@@ -53,6 +53,9 @@ pub async fn add_download(
     // CDN that serves its playlist from an opaque path the type is the only
     // thing that says so — without it the playlist was saved as a file.
     mime: Option<String>,
+    expected_sha256: Option<String>,
+    mirrors: Option<Vec<String>>,
+    queue: Option<String>,
 ) -> Cmd<i64> {
     let url = url.trim().to_string();
     if url.is_empty() {
@@ -63,6 +66,12 @@ pub async fn add_download(
     job.headers = headers.unwrap_or_default();
     job.referrer = referrer.unwrap_or_default();
     job.mime = mime.unwrap_or_default();
+    job.expected_sha256 = expected_sha256.filter(|s| !s.is_empty());
+    job.queue = queue;
+    job.mirrors = mirrors.unwrap_or_default();
+    if !job.mirrors.is_empty() && job.expected_sha256.is_none() {
+        return Err("Imported mirrors require a publisher SHA-256".into());
+    }
     // What the picker weighed the chosen formats at. yt-dlp fetches the video
     // stream and then the audio, so without this the bar is scaled to the first
     // of them and rescales downwards when the second starts.
@@ -120,6 +129,64 @@ pub async fn pause(engine: State<'_, Arc<Engine>>, id: i64) -> Cmd<()> {
 #[tauri::command]
 pub async fn resume(engine: State<'_, Arc<Engine>>, id: i64) -> Cmd<()> {
     engine.resume(id).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn release_assets(
+    engine: State<'_, Arc<Engine>>,
+    url: String,
+) -> Cmd<Vec<mdm_core::releases::Asset>> {
+    mdm_core::releases::assets(&url, engine.settings().proxy)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn assign_queue(engine: State<'_, Arc<Engine>>, id: i64, queue: String) -> Cmd<()> {
+    engine.assign_queue(id, &queue).map_err(err)
+}
+
+#[tauri::command]
+pub fn set_http_limit(engine: State<'_, Arc<Engine>>, rate: Option<u64>) {
+    engine.set_http_limit(rate);
+}
+
+#[tauri::command]
+pub fn set_transfer_limits(
+    engine: State<'_, Arc<Engine>>,
+    id: i64,
+    rate: Option<u64>,
+    connections: Option<u8>,
+) -> Cmd<()> {
+    engine
+        .set_transfer_limits(id, rate, connections)
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn open_source_page(engine: State<'_, Arc<Engine>>, id: i64) -> Cmd<()> {
+    let d = engine.download(id).ok_or("Download no longer exists")?;
+    let url = tauri::Url::parse(&d.referrer).map_err(err)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("No web source page".into());
+    }
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(unix)]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(url.as_str())
+        .spawn()
+        .map_err(err)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn refresh_link(engine: State<'_, Arc<Engine>>, id: i64, url: String) -> Cmd<()> {
+    engine
+        .refresh_link(id, &url)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -680,7 +747,11 @@ pub async fn start_capture(
     id: i64,
     directory: Option<String>,
     filename: Option<String>,
+    queue: Option<String>,
 ) -> Cmd<()> {
+    if let Some(name) = queue {
+        engine.assign_queue(id, &name).map_err(err)?;
+    }
     engine
         .set_target(id, directory.as_deref(), filename.as_deref())
         .map_err(|e| format!("{e:#}"))?;

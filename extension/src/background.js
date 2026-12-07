@@ -470,6 +470,7 @@ let singleUseAskedAt = 0;
  * and never creates one.
  */
 let appAnswered = false;
+let lastDesktopPing = null;
 
 /**
  * Catch up with the app's list.
@@ -503,6 +504,7 @@ async function askApp() {
     const reply = await Native.request({ type: "ping" }, 1500);
     if (reply && Array.isArray(reply.singleUseHosts)) learnSingleUse(reply.singleUseHosts);
     appAnswered = !!(reply && reply.ok);
+    if (appAnswered) lastDesktopPing = new Date().toISOString();
     return appAnswered;
   } catch {
     return false;
@@ -1404,6 +1406,7 @@ browser.tabs.onActivated.addListener(updateBadge);
  * ------------------------------------------------------------------ */
 
 const MENUS = [
+  { id: "mdm-refresh", title: "Use link to refresh an MDM download…", contexts: ["link"] },
   { id: "mdm-link", title: "Download with MDM", contexts: ["link"] },
   { id: "mdm-media", title: "Download this media with MDM", contexts: ["video", "audio", "image"] },
   { id: "mdm-page-links", title: "Download all links on this page…", contexts: ["page"] },
@@ -1420,6 +1423,13 @@ browser.runtime.onInstalled.addListener(() => {
 
 browser.contextMenus.onClicked.addListener(async (info, tab) => {
   switch (info.menuItemId) {
+    case "mdm-refresh":
+      if (!/^https?:/i.test(info.linkUrl || "")) return notifyPlain("Choose an HTTP download link.");
+      try {
+        const reply = await Native.request({ type: "refreshLink", url: info.linkUrl });
+        if (!reply?.accepted) notifyPlain("MDM could not open the refresh window.");
+      } catch { notifyPlain("MDM is not running."); }
+      return;
     case "mdm-link":
       return sendSimple(info.linkUrl, info, tab);
     case "mdm-media":
@@ -1969,6 +1979,8 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
         // optimistically and, on a worker this popup has only just started,
         // may not be open at all yet — neither says whether MDM is running.
         connected: await askApp(),
+        hostPort: Native.isAvailable(),
+        lastDesktopPing,
         media: [...(tabMedia.get(msg.tabId)?.values() ?? [])],
       };
     case "setSettings":

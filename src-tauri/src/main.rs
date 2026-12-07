@@ -196,6 +196,12 @@ fn main() {
             commands::set_settings,
             commands::add_download,
             commands::add_many,
+            commands::refresh_link,
+            commands::set_transfer_limits,
+            commands::set_http_limit,
+            commands::assign_queue,
+            commands::open_source_page,
+            commands::release_assets,
             commands::pause,
             commands::resume,
             commands::retry,
@@ -418,6 +424,11 @@ fn main() {
                         UiRequest::VideoPage { .. } | UiRequest::Started { .. } => {
                             unreachable!("handled above")
                         }
+                        UiRequest::RefreshLink { url } => window::deliver(
+                            &ui_handle,
+                            "mdm://refresh-link",
+                            serde_json::json!({ "url": url }),
+                        ),
                         UiRequest::Batch {
                             links,
                             page_url,

@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS queues (
 fn migrate(conn: &Connection) -> Result<()> {
     for (column, ddl) in [
         (
+            "expected_sha256",
+            "ALTER TABLE downloads ADD COLUMN expected_sha256 TEXT",
+        ),
+        (
+            "refreshed",
+            "ALTER TABLE downloads ADD COLUMN refreshed INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
             "output_name",
             "ALTER TABLE downloads ADD COLUMN output_name TEXT",
         ),
@@ -146,8 +154,8 @@ impl Store {
             "INSERT INTO downloads
                 (url, filename, directory, category, status, total_bytes,
                  completed_bytes, mime, referrer, headers, created_at, queue, use_ytdlp,
-                 output_name, format_id, mirrors)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                 output_name, format_id, mirrors, expected_sha256, refreshed)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![
                 d.url,
                 d.filename,
@@ -165,9 +173,67 @@ impl Store {
                 d.output_name,
                 d.format_id,
                 serde_json::to_string(&d.mirrors)?,
+                d.expected_sha256,
+                d.refreshed,
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn enqueue(&self, id: i64, from: Status) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE downloads SET status='queued', error=NULL, finished_at=NULL WHERE id=?1 AND status=?2",
+            params![id, from.as_str()])?;
+        Ok(())
+    }
+
+    pub fn active_in_queue(&self, name: &str) -> Result<usize> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM downloads WHERE queue=?1 AND status='active'",
+            [name],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn assign_queue(&self, id: i64, name: &str) -> Result<()> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE downloads SET queue=?1 WHERE id=?2 AND status IN ('paused','failed')
+             AND EXISTS(SELECT 1 FROM queues WHERE name=?1)",
+            params![name, id],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Choose an existing queue and a paused or failed download"
+        );
+        Ok(())
+    }
+
+    pub fn refresh_address(
+        &self,
+        old: &Download,
+        url: &str,
+        headers: &[Header],
+        referrer: &str,
+    ) -> Result<()> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE downloads SET url=?1, headers=?2, referrer=?3, mirrors='[]', refreshed=1,
+             status='queued', error=NULL, finished_at=NULL WHERE id=?4 AND url=?5 AND filename=?6
+             AND directory=?7 AND status IN ('paused','failed')",
+            params![
+                url,
+                serde_json::to_string(headers)?,
+                referrer,
+                old.id,
+                old.url,
+                old.filename,
+                old.directory
+            ],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "The download changed while checking its new link"
+        );
+        Ok(())
     }
 
     /// Move a row between the native stream downloader and yt-dlp.
@@ -293,7 +359,7 @@ impl Store {
             "SELECT id, url, filename, directory, category, status, total_bytes,
                     completed_bytes, mime, referrer, headers, error, sha256,
                     created_at, finished_at, queue, use_ytdlp, no_native, output_name,
-                    format_id, mirrors
+                    format_id, mirrors, expected_sha256, refreshed
                FROM downloads
               ORDER BY (status IN ('active','queued','paused')) DESC, created_at DESC
               LIMIT ?1",
@@ -328,7 +394,7 @@ impl Store {
             "SELECT id, url, filename, directory, category, status, total_bytes,
                     completed_bytes, mime, referrer, headers, error, sha256,
                     created_at, finished_at, queue, use_ytdlp, no_native, output_name,
-                    format_id, mirrors
+                    format_id, mirrors, expected_sha256, refreshed
                FROM downloads
               WHERE url = ?1 AND format_id IS ?2
                 AND status IN ('queued','active','paused')
@@ -385,7 +451,7 @@ impl Store {
             "SELECT id, url, filename, directory, category, status, total_bytes,
                     completed_bytes, mime, referrer, headers, error, sha256,
                     created_at, finished_at, queue, use_ytdlp, no_native, output_name,
-                    format_id, mirrors
+                    format_id, mirrors, expected_sha256, refreshed
                FROM downloads
               WHERE status = 'queued' AND queue = ?1
               ORDER BY created_at ASC
@@ -474,12 +540,12 @@ impl Store {
 
 const SELECT_COLS: &str = "SELECT id, url, filename, directory, category, status,
      total_bytes, completed_bytes, mime, referrer, headers, error, sha256,
-     created_at, finished_at, queue, use_ytdlp, no_native, output_name, format_id, mirrors \
+     created_at, finished_at, queue, use_ytdlp, no_native, output_name, format_id, mirrors, expected_sha256, refreshed \
      FROM downloads WHERE id = ?1";
 
 const SELECT_ALL: &str = "SELECT id, url, filename, directory, category, status,
      total_bytes, completed_bytes, mime, referrer, headers, error, sha256,
-     created_at, finished_at, queue, use_ytdlp, no_native, output_name, format_id, mirrors \
+     created_at, finished_at, queue, use_ytdlp, no_native, output_name, format_id, mirrors, expected_sha256, refreshed \
      FROM downloads WHERE {where}";
 
 fn row_to_download(r: &Row<'_>) -> rusqlite::Result<Download> {
@@ -511,6 +577,56 @@ fn row_to_download(r: &Row<'_>) -> rusqlite::Result<Download> {
         output_name: r.get(18)?,
         format_id: r.get(19)?,
         // A row written before this column existed reads as an empty list.
+        expected_sha256: r.get(21)?,
+        refreshed: r.get(22)?,
+        transfer_limits: None,
         mirrors: serde_json::from_str(&r.get::<_, String>(20)?).unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    #[test]
+    fn old_rows_and_new_verification_metadata_survive_reopen() {
+        let path = std::env::temp_dir().join(format!("mdm-port-store-{}.db", std::process::id()));
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute("INSERT INTO downloads (url, filename, directory, status, created_at) VALUES ('https://example.org/file','file','/tmp','paused',0)", []).unwrap();
+        migrate(&conn).unwrap();
+        let store = Store {
+            conn: Mutex::new(conn),
+        };
+        store.ensure_default_queue().unwrap();
+        let mut d = store.get(1).unwrap().unwrap();
+        assert!(d.expected_sha256.is_none() && !d.refreshed);
+        d.expected_sha256 = Some("a".repeat(64));
+        let id = store.insert(&d).unwrap();
+        let mut queue = Queue::default();
+        queue.name = "Overnight".into();
+        store.save_queue(&queue).unwrap();
+        store.assign_queue(id, "Overnight").unwrap();
+        let old = store.get(id).unwrap().unwrap();
+        store
+            .refresh_address(&old, "https://example.org/file?fresh", &[], "")
+            .unwrap();
+        assert!(store
+            .refresh_address(&old, "https://example.org/file?stale", &[], "")
+            .is_err());
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        migrate(&conn).unwrap();
+        let store = Store {
+            conn: Mutex::new(conn),
+        };
+        let queued = store.next_queued("Overnight", 1).unwrap();
+        assert_eq!(queued[0].id, id);
+        assert!(queued[0].refreshed);
+        assert_eq!(queued[0].expected_sha256, d.expected_sha256);
+        assert_eq!(queued[0].url, "https://example.org/file?fresh");
+        assert_eq!(store.list(10).unwrap().len(), 2);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
 }

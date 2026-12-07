@@ -145,7 +145,12 @@ pub fn queue_open_at(q: &Queue, minute: u16, weekday: u8) -> bool {
     if !q.enabled {
         return false;
     }
-    if !q.days.is_empty() && !q.days.contains(&weekday) {
+    // The early hours of an overnight run belong to its starting day.
+    let day = match (q.start_minute, q.stop_minute) {
+        (Some(start), Some(stop)) if start > stop && minute < stop => (weekday + 6) % 7,
+        _ => weekday,
+    };
+    if !q.days.is_empty() && !q.days.contains(&day) {
         return false;
     }
     match (q.start_minute, q.stop_minute) {
@@ -408,6 +413,8 @@ mod tests {
             headers: Vec::new(),
             error: None,
             sha256: None,
+            refreshed: false,
+            transfer_limits: None,
             created_at: 0,
             finished_at: None,
             queue: "Main".into(),
@@ -416,6 +423,7 @@ mod tests {
             output_name: None,
             format_id: None,
             mirrors: Vec::new(),
+            expected_sha256: None,
         }
     }
 
@@ -431,8 +439,10 @@ mod tests {
     /// A job as the extension sends one. Only `url` is ever required of it.
     fn job(url: &str) -> Job {
         Job {
+            queue: None,
             url: url.to_string(),
             mirrors: Vec::new(),
+            expected_sha256: None,
             filename: String::new(),
             size: -1,
             mime: String::new(),
@@ -899,5 +909,19 @@ mod tests {
                 "{url} should stay on the native path"
             );
         }
+    }
+    #[test]
+    fn monday_night_queue_runs_into_tuesday_morning() {
+        let q = Queue {
+            days: vec![0],
+            enabled: true,
+            start_minute: Some(1380),
+            stop_minute: Some(360),
+            ..Queue::default()
+        };
+        assert!(queue_open_at(&q, 1390, 0));
+        assert!(queue_open_at(&q, 310, 1));
+        assert!(!queue_open_at(&q, 310, 0));
+        assert!(!queue_open_at(&q, 360, 1));
     }
 }

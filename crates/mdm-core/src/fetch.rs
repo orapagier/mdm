@@ -117,6 +117,9 @@ pub struct Spec {
     pub proxy: String,
     /// Checked after the last byte lands, before the file takes its real name.
     pub expected_sha256: Option<String>,
+    pub refreshed: bool,
+    pub bandwidth: Option<Arc<Bandwidth>>,
+    pub live_limits: Option<tokio::sync::watch::Sender<(u64, u8)>>,
 }
 
 impl Spec {
@@ -134,6 +137,9 @@ impl Spec {
             retries: 5,
             proxy: String::new(),
             expected_sha256: None,
+            refreshed: false,
+            bandwidth: None,
+            live_limits: None,
         }
     }
 }
@@ -541,6 +547,49 @@ fn load_state(part: &Path, probe: &Probe) -> Option<Vec<(u64, u64)>> {
     }
 }
 
+/// Replacement links can reuse ranges only for the same resource with a strong validator.
+fn recovery_state(part: &Path, probe: &Probe) -> Result<State> {
+    let state: State = serde_json::from_slice(
+        &std::fs::read(state_path(part)).context("No resumable range checkpoint is available")?,
+    )?;
+    let before = url::Url::parse(&state.url)?;
+    let after = url::Url::parse(&probe.url)?;
+    let tag = state.validator.as_deref().unwrap_or("");
+    anyhow::ensure!(
+        before.origin() == after.origin()
+            && before.path() == after.path()
+            && tag.starts_with('"')
+            && tag.ends_with('"')
+            && tag.len() >= 2
+            && probe.validator.as_deref() == Some(tag)
+            && probe.size == Some(state.size)
+            && probe.resumable
+            && !is_html(&probe.mime),
+        "Replacement must serve the same resource, length and strong ETag with range support"
+    );
+    anyhow::ensure!(
+        std::fs::metadata(part)?.len() == state.size
+            && !state.done.is_empty()
+            && state.done.iter().all(|&(a, b)| a < b && b <= state.size)
+            && state.done.windows(2).all(|w| w[0].1 <= w[1].0),
+        "Incomplete or invalid range checkpoint"
+    );
+    Ok(state)
+}
+
+pub async fn check_replacement(spec: &Spec, target: &Path) -> Result<()> {
+    let mut part = target.as_os_str().to_owned();
+    part.push(PART_SUFFIX);
+    anyhow::ensure!(
+        Path::new(&part).is_file() && state_path(Path::new(&part)).is_file(),
+        "No resumable range checkpoint is available"
+    );
+    let client = client(spec).await?;
+    let probe = probe(&client, &spec.url).await?;
+    recovery_state(Path::new(&part), &probe)?;
+    Ok(())
+}
+
 fn save_state(part: &Path, probe: &Probe, done: &[(u64, u64)]) {
     let Some(size) = probe.size else { return };
     let state = State {
@@ -566,32 +615,39 @@ fn save_state(part: &Path, probe: &Probe, done: &[(u64, u64)]) {
 
 /// A token bucket shared by every connection, so the cap is on the download
 /// rather than on each of its parts.
+#[derive(Debug)]
 struct Limiter {
-    rate: u64,
-    state: Mutex<(f64, Instant)>,
+    state: Mutex<(u64, f64, Instant)>,
 }
 
 impl Limiter {
     fn new(rate: u64) -> Self {
         Self {
-            rate,
-            state: Mutex::new((rate as f64, Instant::now())),
+            state: Mutex::new((rate, rate as f64, Instant::now())),
         }
     }
 
     /// How long to wait before spending `n` bytes.
-    fn take(&self, n: u64) -> Duration {
+    fn take(&self, n: u64, rate: u64) -> Duration {
         let mut state = self.state.lock().unwrap();
-        let (ref mut tokens, ref mut last) = *state;
+        let (ref mut previous_rate, ref mut tokens, ref mut last) = *state;
+        if *previous_rate != rate {
+            *previous_rate = rate;
+            *tokens = rate as f64;
+            *last = Instant::now();
+        }
+        if rate == 0 {
+            return Duration::ZERO;
+        }
         let now = Instant::now();
-        *tokens = (*tokens + now.duration_since(*last).as_secs_f64() * self.rate as f64)
-            .min(self.rate as f64);
+        *tokens =
+            (*tokens + now.duration_since(*last).as_secs_f64() * rate as f64).min(rate as f64);
         *last = now;
         *tokens -= n as f64;
         if *tokens >= 0.0 {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64(-*tokens / self.rate as f64)
+            Duration::from_secs_f64(-*tokens / rate as f64)
         }
     }
 }
@@ -599,6 +655,36 @@ impl Limiter {
 /* ------------------------------------------------------------------ *
  * Adaptive concurrency
  * ------------------------------------------------------------------ */
+
+/// A single token bucket for the engine's native HTTP transfers.
+#[derive(Debug)]
+pub struct Bandwidth {
+    speed: tokio::sync::watch::Sender<u64>,
+    bucket: Limiter,
+}
+
+impl Bandwidth {
+    pub fn new(rate: u64) -> Self {
+        Self {
+            speed: tokio::sync::watch::channel(rate).0,
+            bucket: Limiter::new(rate),
+        }
+    }
+
+    pub fn rate(&self) -> u64 {
+        *self.speed.borrow()
+    }
+    pub fn set(&self, rate: u64) {
+        self.speed.send_if_modified(|v| {
+            if *v == rate {
+                false
+            } else {
+                *v = rate;
+                true
+            }
+        });
+    }
+}
 
 /// Decides how many connections to run, by trying and measuring.
 ///
@@ -734,7 +820,13 @@ async fn govern(
             return;
         }
 
-        let current = governor.target.load(Ordering::Relaxed);
+        let max = max.min(
+            shared
+                .live_limits
+                .as_ref()
+                .map_or(MAX_CONNECTIONS, |tx| tx.borrow().1) as usize,
+        );
+        let current = governor.target.fetch_min(max, Ordering::Relaxed).min(max);
         log::debug!(
             "governor: {current} connections moved {:.0} KB/s ({} live)",
             speed / 1024.0,
@@ -836,11 +928,15 @@ struct Counters {
 }
 
 struct Shared {
+    recovery_identity: Option<(String, u64)>,
     work: Work,
     counters: Counters,
     stop: Arc<AtomicBool>,
     file: std::fs::File,
-    limiter: Option<Limiter>,
+    limiter: Limiter,
+    default_speed: u64,
+    bandwidth: Option<Arc<Bandwidth>>,
+    live_limits: Option<tokio::sync::watch::Sender<(u64, u8)>>,
     /// Set when a server answers 429 or 503: it is asking for fewer
     /// connections, and that is not a measurement to be argued with.
     pushback: AtomicBool,
@@ -1263,9 +1359,10 @@ pub async fn download_open(
         .with_context(|| format!("opening {}", part.display()))?;
     // Nothing is resumed here, so whatever an earlier attempt left is not ours
     // to write around.
-    file.set_len(0).ok();
+    file.set_len(0)?;
 
     let shared = Arc::new(Shared {
+        recovery_identity: None,
         work: Work::new(VecDeque::new(), Vec::new()),
         counters: Counters {
             received: AtomicU64::new(0),
@@ -1274,7 +1371,10 @@ pub async fn download_open(
         },
         stop: stop.clone(),
         file,
-        limiter: (spec.max_speed > 0).then(|| Limiter::new(spec.max_speed)),
+        limiter: Limiter::new(spec.max_speed),
+        default_speed: spec.max_speed,
+        bandwidth: spec.bandwidth.clone(),
+        live_limits: spec.live_limits.clone(),
         pushback: AtomicBool::new(false),
     });
 
@@ -1316,9 +1416,9 @@ pub async fn download_open(
         bail!("stopped — this link answers once, so there is nothing to resume");
     }
 
-    shared.file.sync_all().ok();
+    shared.file.sync_all().context("syncing downloaded file")?;
     if let Some(expected) = &spec.expected_sha256 {
-        verify(&part, expected)?;
+        verify_async(&part, expected).await?;
     }
     std::fs::rename(&part, &target)
         .with_context(|| format!("renaming {} into place", part.display()))?;
@@ -1343,6 +1443,47 @@ pub async fn download_open(
 /// partial file and its state beside it, which is what a later call resumes
 /// from.
 pub async fn download(
+    spec: Spec,
+    tx: tokio::sync::mpsc::Sender<Event>,
+    stop: Arc<AtomicBool>,
+) -> Result<PathBuf> {
+    if spec.expected_sha256.is_none() || spec.mirrors.is_empty() {
+        return download_once(spec, tx, stop).await;
+    }
+    let original = url::Url::parse(&spec.url)?.origin();
+    let sources: Vec<_> = std::iter::once(spec.url.clone())
+        .chain(spec.mirrors.iter().cloned())
+        .collect();
+    let mut result = download_once(spec.clone(), tx.clone(), stop.clone()).await;
+    for source in sources {
+        if stop.load(Ordering::Relaxed) || !result.as_ref().is_err_and(|e| mirror_failure(e)) {
+            break;
+        }
+        let mut one = spec.clone();
+        one.mirrors.clear();
+        if url::Url::parse(&source)?.origin() != original {
+            one.headers.clear();
+            one.referrer = None;
+        }
+        one.url = source;
+        result = download_once(one, tx.clone(), stop.clone()).await;
+    }
+    result
+}
+
+fn mirror_failure(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some() || {
+        let message = error.to_string();
+        is_page_response(&message)
+            || message.contains("checksum mismatch")
+            || message.contains("answered 4")
+            || message.contains("answered 5")
+            || message.contains("ignored the range")
+            || message.contains("backing off")
+    }
+}
+
+async fn download_once(
     spec: Spec,
     tx: tokio::sync::mpsc::Sender<Event>,
     stop: Arc<AtomicBool>,
@@ -1396,9 +1537,11 @@ pub async fn download(
     // chunked or range-less response is one stream by definition, and asking
     // for more connections would fetch the whole file several times over.
     let size = probe.size.unwrap_or(0);
-    let splittable = probe.resumable && size > spec.min_split;
+    let splittable = probe.resumable && (spec.refreshed || size > spec.min_split);
 
-    let resumed = if splittable {
+    let resumed = if spec.refreshed {
+        recovery_state(&part, &probe)?.done
+    } else if splittable && file.metadata()?.len() == size {
         load_state(&part, &probe).unwrap_or_default()
     } else {
         Vec::new()
@@ -1406,10 +1549,10 @@ pub async fn download(
     if resumed.is_empty() {
         // Nothing to keep: start the file clean rather than writing over
         // whatever a previous, unrelated attempt left.
-        file.set_len(0).ok();
+        file.set_len(0)?;
     }
     if splittable {
-        file.set_len(size).ok();
+        file.set_len(size)?;
     }
 
     if splittable {
@@ -1422,6 +1565,7 @@ pub async fn download(
 
     let host = host_of(&probe.url);
     let max = match spec.concurrency {
+        Concurrency::Auto { .. } if spec.live_limits.is_some() => host_limit(&host) as usize,
         Concurrency::Fixed(n) => n.clamp(1, MAX_CONNECTIONS) as usize,
         // Whatever this host has already shown it tolerates outranks the
         // ceiling asked for here.
@@ -1449,6 +1593,11 @@ pub async fn download(
     let work = Work::new(plan(gaps, ceiling, spec.min_split), resumed);
 
     let shared = Arc::new(Shared {
+        recovery_identity: probe
+            .validator
+            .clone()
+            .filter(|_| spec.refreshed)
+            .map(|tag| (tag, size)),
         work,
         counters: Counters {
             received: AtomicU64::new(0),
@@ -1456,7 +1605,10 @@ pub async fn download(
         },
         stop: stop.clone(),
         file,
-        limiter: (spec.max_speed > 0).then(|| Limiter::new(spec.max_speed)),
+        limiter: Limiter::new(spec.max_speed),
+        default_speed: spec.max_speed,
+        bandwidth: spec.bandwidth.clone(),
+        live_limits: spec.live_limits.clone(),
         pushback: AtomicBool::new(false),
     });
     let already = shared.work.completed_bytes();
@@ -1505,16 +1657,20 @@ pub async fn download(
     if let Some(w) = watching {
         w.abort();
     }
-    outcome.context("the download supervisor stopped unexpectedly")??;
+    let result = outcome.context("the download supervisor stopped unexpectedly")?;
+    if let Err(error) = result {
+        save_state(&part, &probe, &shared.work.done.lock().unwrap());
+        return Err(error);
+    }
 
     if stop.load(Ordering::Relaxed) {
         save_state(&part, &probe, &shared.work.done.lock().unwrap());
         bail!("stopped");
     }
 
-    shared.file.sync_all().ok();
+    shared.file.sync_all().context("syncing downloaded file")?;
     if let Some(expected) = &spec.expected_sha256 {
-        verify(&part, expected)?;
+        verify_async(&part, expected).await?;
     }
 
     // Only now does it get the real name: a file under its final name is a
@@ -1545,6 +1701,22 @@ async fn conduct(
     splittable: bool,
 ) -> Result<()> {
     let mut running: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
+    let primary_origin = url::Url::parse(&spec.url)?.origin();
+    let mut anonymous = None;
+    let mut connections = Vec::with_capacity(sources.len());
+    for url in sources.iter() {
+        let scoped_client = if url::Url::parse(url)?.origin() == primary_origin {
+            client.clone()
+        } else {
+            if anonymous.is_none() {
+                let mut clean = Spec::new(url.clone(), &spec.dir);
+                clean.proxy = spec.proxy.clone();
+                anonymous = Some(stream_client(&clean).await?);
+            }
+            anonymous.as_ref().unwrap().clone()
+        };
+        connections.push((url.clone(), scoped_client));
+    }
     let mut next_slot = 0usize;
     let mut failure: Option<anyhow::Error> = None;
 
@@ -1561,16 +1733,23 @@ async fn conduct(
             }
         }
 
-        running.retain(|task| !task.is_finished());
+        let user_ceiling = spec
+            .live_limits
+            .as_ref()
+            .map_or(MAX_CONNECTIONS, |tx| tx.borrow().1) as usize;
         let want = governor
             .target
             .load(Ordering::Relaxed)
             .min(governor.ceiling.load(Ordering::Relaxed))
+            .min(user_ceiling)
             .max(1);
 
         // Spawn up to the target, but only while there is work a new
         // connection could actually take — asking without taking, so the
         // question does not consume the answer.
+        if running.len() > want {
+            wind_down(&shared.work, running.len() - want);
+        }
         let mut scanned = 0;
         while running.len() < want && shared.work.has_work(spec.min_split) {
             let slot = next_slot % MAX_CONNECTIONS as usize;
@@ -1584,8 +1763,7 @@ async fn conduct(
                 continue;
             }
             let shared = shared.clone();
-            let client = client.clone();
-            let url = sources[slot % sources.len()].clone();
+            let (url, client) = connections[slot % connections.len()].clone();
             let spec = spec.clone();
             running.push(tokio::spawn(async move {
                 work(shared, client, url, slot, spec, splittable).await
@@ -1744,6 +1922,9 @@ async fn segment(
     }
 
     let mut request = client.get(url);
+    if let Some((tag, _)) = &shared.recovery_identity {
+        request = request.header(reqwest::header::IF_MATCH, tag);
+    }
     if splittable {
         request = request.header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1));
     }
@@ -1776,6 +1957,27 @@ async fn segment(
         bail!("connection {slot}: the server ignored the range request ({status})");
     }
 
+    if let Some((tag, size)) = &shared.recovery_identity {
+        let actual = response.headers();
+        let resource = url::Url::parse(url)?;
+        anyhow::ensure!(
+            response.url().origin() == resource.origin()
+                && response.url().path() == resource.path(),
+            "The recovered range was redirected to another resource"
+        );
+        let range = format!("bytes {start}-{}/{size}", end - 1);
+        anyhow::ensure!(
+            actual
+                .get(reqwest::header::ETAG)
+                .and_then(|h| h.to_str().ok())
+                == Some(tag)
+                && actual
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|h| h.to_str().ok())
+                    == Some(range.as_str()),
+            "The server changed the recovered file or returned the wrong range"
+        );
+    }
     shared.counters.active.fetch_add(1, Ordering::Relaxed);
     let result = drain(shared, response, slot, splittable).await;
     shared.counters.active.fetch_sub(1, Ordering::Relaxed);
@@ -1792,6 +1994,22 @@ async fn host_slot(host: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
 
 /// Copy the body to its offsets, honouring the rate limit, the stop flag and
 /// whatever the governor decided while this was running.
+async fn wait_for_budget<T: Send + Sync>(
+    wait: Duration,
+    mut updates: Option<&mut tokio::sync::watch::Receiver<T>>,
+    stop: &AtomicBool,
+) {
+    let deadline = tokio::time::Instant::now() + wait;
+    while !stop.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
+        let wake = deadline.min(tokio::time::Instant::now() + Duration::from_millis(200));
+        if let Some(rx) = updates.as_mut() {
+            tokio::select! { _ = tokio::time::sleep_until(wake) => {}, _ = rx.changed() => return }
+        } else {
+            tokio::time::sleep_until(wake).await;
+        }
+    }
+}
+
 async fn drain(
     shared: &Arc<Shared>,
     response: reqwest::Response,
@@ -1800,6 +2018,8 @@ async fn drain(
 ) -> Result<()> {
     let claim = &shared.work.claims[slot];
     let mut stream = response.bytes_stream();
+    let mut limits = shared.live_limits.as_ref().map(|tx| tx.subscribe());
+    let mut global = shared.bandwidth.as_ref().map(|b| b.speed.subscribe());
     let mut buffer: Vec<u8> = Vec::with_capacity(WRITE_BUFFER);
     let mut offset = claim.cursor.load(Ordering::Acquire);
     let segment_start = offset;
@@ -1837,12 +2057,19 @@ async fn drain(
             .received
             .fetch_add(take as u64, Ordering::Relaxed);
 
-        if let Some(limiter) = &shared.limiter {
-            let wait = limiter.take(take as u64);
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
-        }
+        let rate = limits
+            .as_mut()
+            .map_or(shared.default_speed, |rx| rx.borrow_and_update().0);
+        let local_wait = shared.limiter.take(take as u64, rate);
+        let global_wait = match (&shared.bandwidth, global.as_mut()) {
+            (Some(budget), Some(rx)) => budget.bucket.take(take as u64, *rx.borrow_and_update()),
+            _ => Duration::ZERO,
+        };
+        // Both budgets start at receipt. Waiting concurrently enforces the tighter cap.
+        tokio::join!(
+            wait_for_budget(local_wait, limits.as_mut(), &shared.stop),
+            wait_for_budget(global_wait, global.as_mut(), &shared.stop)
+        );
 
         if buffer.len() >= WRITE_BUFFER {
             flush(shared, &mut buffer, &mut offset, claim, segment_start)?;
@@ -1908,6 +2135,14 @@ fn write_at(file: &std::fs::File, buffer: &[u8], offset: u64) -> Result<()> {
     Ok(())
 }
 
+async fn verify_async(part: &Path, expected: &str) -> Result<()> {
+    let part = part.to_path_buf();
+    let expected = expected.to_owned();
+    tokio::task::spawn_blocking(move || verify(&part, &expected))
+        .await
+        .context("checksum worker stopped")?
+}
+
 /// Hash the finished file and compare, before it takes the name that says it
 /// is good.
 fn verify(part: &Path, expected: &str) -> Result<()> {
@@ -1917,6 +2152,11 @@ fn verify(part: &Path, expected: &str) -> Result<()> {
     std::io::copy(&mut file, &mut hasher).context("reading the file to verify it")?;
     let actual = format!("{:x}", hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected.trim()) {
+        if let Err(error) = std::fs::remove_file(state_path(part)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
         bail!("checksum mismatch: expected {expected}, got {actual}");
     }
     Ok(())
@@ -2282,8 +2522,8 @@ mod tests {
     fn the_bucket_hands_out_a_second_of_bytes_per_second() {
         let limiter = Limiter::new(1000);
         // The bucket starts full, so the first burst is free.
-        assert_eq!(limiter.take(1000), Duration::ZERO);
-        let wait = limiter.take(1000);
+        assert_eq!(limiter.take(1000, 1000), Duration::ZERO);
+        let wait = limiter.take(1000, 1000);
         assert!(
             wait > Duration::from_millis(900) && wait <= Duration::from_secs(1),
             "expected about a second of backpressure, got {wait:?}"
@@ -2338,5 +2578,73 @@ mod tests {
         assert_eq!(load_state(&part, &resized), None);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn refresh_requires_the_original_resource_and_strong_validator() {
+        let dir = std::env::temp_dir().join(format!("mdm-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("file.mdmdownload");
+        std::fs::write(&part, b"abcd").unwrap();
+        let before = Probe {
+            url: "https://example.test/a?old".into(),
+            size: Some(4),
+            resumable: true,
+            filename: "a".into(),
+            mime: "application/octet-stream".into(),
+            validator: Some("\"v1\"".into()),
+        };
+        save_state(&part, &before, &[(0, 2)]);
+        let mut next = before.clone();
+        next.url = "https://example.test/a?renewed".into();
+        assert_eq!(recovery_state(&part, &next).unwrap().done, vec![(0, 2)]);
+        for candidate in [
+            Probe {
+                size: Some(5),
+                ..next.clone()
+            },
+            Probe {
+                url: "https://other.test/a".into(),
+                ..next.clone()
+            },
+            Probe {
+                url: "https://example.test/b".into(),
+                ..next.clone()
+            },
+            Probe {
+                validator: Some("\"v2\"".into()),
+                ..next.clone()
+            },
+            Probe {
+                validator: None,
+                ..next.clone()
+            },
+            Probe {
+                mime: "text/html".into(),
+                ..next.clone()
+            },
+            Probe {
+                resumable: false,
+                ..next.clone()
+            },
+        ] {
+            assert!(recovery_state(&part, &candidate).is_err());
+            assert_eq!(std::fs::read(&part).unwrap(), b"abcd");
+        }
+        next.validator = Some("W/\"weak\"".into());
+        save_state(&part, &next, &[(0, 2)]);
+        assert!(recovery_state(&part, &next).is_err());
+        assert!(verify(&part, &"0".repeat(64)).is_err());
+        assert!(!state_path(&part).exists());
+        assert!(part.exists());
+        verify(&part, &crate::checksum::sha256_file(&part).unwrap()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_rate_change_replaces_previous_bucket_debt() {
+        let bucket = Limiter::new(1024);
+        assert!(bucket.take(2048, 1024) > Duration::ZERO);
+        assert_eq!(bucket.take(2048, 0), Duration::ZERO);
+        assert_eq!(bucket.take(1024, 2048), Duration::ZERO);
     }
 }

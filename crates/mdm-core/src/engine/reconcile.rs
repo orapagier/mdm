@@ -298,7 +298,9 @@ impl Engine {
         log::info!("#{} complete: {}", d.id, d.filename);
 
         let settings = self.settings();
-        if settings.checksum {
+        if let Some(hash) = &d.expected_sha256 {
+            self.store.set_sha256(d.id, hash)?;
+        } else if settings.checksum {
             let path = d.full_path();
             let id = d.id;
             let store = self.store.clone();
@@ -323,6 +325,24 @@ impl Engine {
     /// before any of them, by a function with no database and no runtime, and
     /// is tested there.
     pub(super) async fn on_failure(&self, d: &Download, message: &str) -> Result<()> {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("not enough room")
+            || lower.contains("no space left on device")
+            || lower.contains("not enough space on the disk")
+        {
+            self.store.set_status(
+                d.id,
+                Status::Failed,
+                Some("Disk full. Free space on the destination drive, then retry."),
+            )?;
+            self.live.lock().unwrap().remove(&d.id);
+            return Ok(());
+        }
+        if d.refreshed || d.expected_sha256.is_some() {
+            self.store.set_status(d.id, Status::Failed, Some(message))?;
+            self.live.lock().unwrap().remove(&d.id);
+            return Ok(());
+        }
         let settings = self.settings();
         let attempts = {
             let mut r = self.retries.lock().unwrap();

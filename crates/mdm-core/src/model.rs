@@ -21,12 +21,16 @@ impl Header {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
+    #[serde(default)]
+    pub queue: Option<String>,
     pub url: String,
     /// Other servers the capture found holding this same file (RFC 6249
     /// `Link: rel=duplicate`). Dealt across connections alongside `url` so one file can
     /// be pulled from several places at once.
     #[serde(default)]
     pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
     #[serde(default)]
     pub filename: String,
     /// `-1` when the server sent no Content-Length.
@@ -164,6 +168,10 @@ pub struct Download {
     pub headers: Vec<Header>,
     pub error: Option<String>,
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub refreshed: bool,
+    #[serde(default)]
+    pub transfer_limits: Option<(u64, u8)>,
     /// Unix seconds.
     pub created_at: i64,
     pub finished_at: Option<i64>,
@@ -196,6 +204,8 @@ pub struct Download {
     /// later attempt gets to see again.
     #[serde(default)]
     pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 impl Download {

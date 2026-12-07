@@ -47,6 +47,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(700);
 pub struct Snapshot {
     pub downloads: Vec<Download>,
     pub global_speed: i64,
+    pub http_limit: u64,
     pub active: i64,
     pub queued: i64,
 }
@@ -63,6 +64,24 @@ struct Claim<'a> {
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         self.set.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// Counts a start until its row becomes active, including time spent waiting
+/// for the headers of a one-use browser request. Cancellation releases it.
+struct QueueSlot<'a> {
+    starting: &'a Mutex<HashMap<String, usize>>,
+    name: &'a str,
+}
+
+impl Drop for QueueSlot<'_> {
+    fn drop(&mut self) {
+        let mut starting = self.starting.lock().unwrap();
+        let count = starting.get_mut(self.name).expect("reserved queue slot");
+        *count -= 1;
+        if *count == 0 {
+            starting.remove(self.name);
+        }
     }
 }
 
@@ -89,6 +108,9 @@ enum Fetcher {
 /// Deliberately shaped like [`YtState`]: both are engines the poll loop has to
 /// watch rather than ask, so they are reaped the same way.
 struct FetchState {
+    /// The browser handed us the only response a one-use address will serve.
+    held_response: bool,
+    limits: Option<tokio::sync::watch::Sender<(u64, u8)>>,
     downloaded: i64,
     total: i64,
     speed: i64,
@@ -194,6 +216,7 @@ pub struct Engine {
     events: broadcast::Sender<Snapshot>,
     /// Downloads the scheduler has parked because their queue window is shut.
     scheduler_held: Mutex<HashSet<i64>>,
+    starting_per_queue: Mutex<HashMap<String, usize>>,
     /// Rows a dispatch is currently working on.
     ///
     /// Starting a download is not instant — a yt-dlp job asks the extractor
@@ -216,6 +239,7 @@ pub struct Engine {
     retry_after: Mutex<HashMap<i64, std::time::Instant>>,
     ytdlp_jobs: Mutex<HashMap<i64, YtState>>,
     fetch_jobs: Mutex<HashMap<i64, FetchState>>,
+    bandwidth: Arc<fetch::Bandwidth>,
     /// Live speed/connection counts, which are not worth persisting.
     live: Mutex<HashMap<i64, (i64, i64)>>,
     /// Weak handle to ourselves so spawned tasks can reach the engine without
@@ -232,9 +256,11 @@ impl Engine {
 
         let engine = Arc::new(Self {
             store,
+            bandwidth: Arc::new(fetch::Bandwidth::new(settings.max_speed)),
             settings: RwLock::new(settings),
             events,
             scheduler_held: Mutex::new(HashSet::new()),
+            starting_per_queue: Mutex::new(HashMap::new()),
             claimed: Mutex::new(HashSet::new()),
             retries: Mutex::new(HashMap::new()),
             retry_after: Mutex::new(HashMap::new()),
@@ -280,11 +306,54 @@ impl Engine {
         self.store.get(id).ok().flatten()
     }
 
+    pub fn set_http_limit(&self, rate: Option<u64>) {
+        self.bandwidth
+            .set(rate.unwrap_or_else(|| self.settings().max_speed));
+    }
+
+    pub fn set_transfer_limits(
+        &self,
+        id: i64,
+        rate: Option<u64>,
+        connections: Option<u8>,
+    ) -> Result<()> {
+        let settings = self.settings();
+        let ceiling = connections.unwrap_or(settings.connections);
+        anyhow::ensure!(
+            (1..=fetch::MAX_CONNECTIONS).contains(&ceiling),
+            "Choose 1–32 connections"
+        );
+        let jobs = self.fetch_jobs.lock().unwrap();
+        let limits = jobs
+            .get(&id)
+            .and_then(|state| state.limits.as_ref())
+            .context("This HTTP transfer is no longer running")?;
+        limits.send_replace((rate.unwrap_or(settings.max_speed_per_download), ceiling));
+        Ok(())
+    }
+
     pub fn queues(&self) -> Result<Vec<Queue>> {
         self.store.queues()
     }
 
+    pub fn assign_queue(&self, id: i64, name: &str) -> Result<()> {
+        self.store.assign_queue(id, name)
+    }
+
     pub fn save_queue(&self, q: &Queue) -> Result<()> {
+        anyhow::ensure!(
+            !q.name.trim().is_empty()
+                && q.name.len() <= 80
+                && q.max_concurrent > 0
+                && q.max_concurrent <= 20
+                && q.start_minute.is_some() == q.stop_minute.is_some()
+                && q.start_minute
+                    .into_iter()
+                    .chain(q.stop_minute)
+                    .all(|m| m < 1440)
+                && q.days.iter().all(|d| *d < 7),
+            "Invalid queue name, schedule or concurrency"
+        );
         self.store.save_queue(q)
     }
 
@@ -302,6 +371,15 @@ impl Engine {
             }
         }
         drop(live);
+        {
+            let jobs = self.fetch_jobs.lock().unwrap();
+            for d in &mut downloads {
+                d.transfer_limits = jobs
+                    .get(&d.id)
+                    .and_then(|job| job.limits.as_ref())
+                    .map(|tx| *tx.borrow());
+            }
+        }
 
         let global_speed = downloads
             .iter()
@@ -320,6 +398,7 @@ impl Engine {
         Ok(Snapshot {
             downloads,
             global_speed,
+            http_limit: self.bandwidth.rate(),
             active,
             queued,
         })
@@ -351,8 +430,10 @@ impl Engine {
 
 fn job_from(d: &Download) -> Job {
     Job {
+        queue: Some(d.queue.clone()),
         url: d.url.clone(),
         mirrors: d.mirrors.clone(),
+        expected_sha256: d.expected_sha256.clone(),
         filename: d.filename.clone(),
         size: d.total_bytes,
         mime: d.mime.clone(),
@@ -523,8 +604,10 @@ pub fn wants_ytdlp(job: &Job) -> bool {
 /// Convenience for the UI's "add URL" box.
 pub fn job_from_url(url: &str) -> Job {
     Job {
+        queue: None,
         url: url.to_string(),
         mirrors: Vec::new(),
+        expected_sha256: None,
         filename: String::new(),
         size: -1,
         mime: String::new(),

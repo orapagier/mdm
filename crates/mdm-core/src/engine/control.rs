@@ -30,17 +30,7 @@ impl Engine {
     }
 
     pub async fn resume(&self, id: i64) -> Result<()> {
-        let Some(d) = self.store.get(id)? else {
-            return Ok(());
-        };
-        // Every downloader MDM has left resumes from what is already on disk
-        // rather than from a handle held by something else, so resuming is
-        // simply dispatching again: the fetcher picks up from its range state,
-        // the stream downloader from the segment it had reached, and yt-dlp
-        // from its own partial fragments.
-        let job = job_from(&d);
-        self.store.set_status(id, Status::Queued, None)?;
-        self.dispatch(&d, &job).await?;
+        self.store.enqueue(id, Status::Paused)?;
         self.broadcast().await;
         Ok(())
     }
@@ -89,18 +79,61 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn retry(&self, id: i64) -> Result<()> {
-        let Some(d) = self.store.get(id)? else {
-            return Ok(());
-        };
-        self.retries.lock().unwrap().remove(&id);
-        // Asked for by hand, so it goes now — whatever backoff an automatic
-        // attempt was still sitting out is not the user's to wait through.
+    pub async fn refresh_link(&self, id: i64, address: &str) -> Result<()> {
+        let candidate = url::Url::parse(address.trim())?;
+        anyhow::ensure!(
+            matches!(candidate.scheme(), "http" | "https")
+                && candidate.username().is_empty()
+                && candidate.password().is_none(),
+            "Use an HTTP or HTTPS link without embedded credentials"
+        );
+        let d = self.store.get(id)?.context("Download no longer exists")?;
+        anyhow::ensure!(
+            matches!(d.status, Status::Paused | Status::Failed)
+                && !d.use_ytdlp
+                && !crate::stream::looks_like_manifest(&d.url, &d.mime),
+            "Pause the direct file download before refreshing its link"
+        );
+        anyhow::ensure!(
+            !self.fetch_jobs.lock().unwrap().contains_key(&id),
+            "The previous transfer is still stopping. Try again shortly."
+        );
+        // The browser's request context belongs to this resource only.
+        let original = url::Url::parse(&d.url)?;
+        let mut spec = fetch::Spec::new(candidate.to_string(), &d.directory);
+        let settings = self.settings();
+        spec.proxy = settings.proxy.clone();
+        if original.origin() == candidate.origin() && original.path() == candidate.path() {
+            spec.headers = d.headers.clone();
+            spec.referrer = Some(d.referrer.clone()).filter(|v| !v.is_empty());
+        }
+        let saved_headers = spec.headers.clone();
+        if !spec
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("authorization"))
+        {
+            if let Some(header) = authorization_for(candidate.as_str(), &settings) {
+                spec.headers.push(header);
+            }
+        }
+        fetch::check_replacement(&spec, &d.full_path()).await?;
+        self.store.refresh_address(
+            &d,
+            candidate.as_str(),
+            &saved_headers,
+            spec.referrer.as_deref().unwrap_or(""),
+        )?;
         self.retry_after.lock().unwrap().remove(&id);
-        self.store.set_status(id, Status::Queued, None)?;
-        let job = job_from(&d);
-        let fresh = self.store.get(id)?.unwrap_or(d);
-        self.dispatch(&fresh, &job).await?;
+        self.retries.lock().unwrap().remove(&id);
+        self.broadcast().await;
+        Ok(())
+    }
+
+    pub async fn retry(&self, id: i64) -> Result<()> {
+        self.retries.lock().unwrap().remove(&id);
+        self.retry_after.lock().unwrap().remove(&id);
+        self.store.enqueue(id, Status::Failed)?;
         self.broadcast().await;
         Ok(())
     }
@@ -141,8 +174,10 @@ impl Engine {
     }
 
     pub async fn pause_all(&self) -> Result<()> {
-        for d in self.store.by_status(Status::Active)? {
-            let _ = self.pause(d.id).await;
+        for status in [Status::Queued, Status::Active] {
+            for d in self.store.by_status(status)? {
+                self.pause(d.id).await?;
+            }
         }
         Ok(())
     }
@@ -207,6 +242,9 @@ impl Engine {
 
     pub async fn update_settings(&self, new: Settings) -> Result<()> {
         crate::config::save(&new)?;
+        if new.max_speed != self.settings().max_speed {
+            self.bandwidth.set(new.max_speed);
+        }
         *self.settings.write().unwrap() = new;
 
         // Everything applies live now: the fetcher and the stream downloader

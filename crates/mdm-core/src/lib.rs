@@ -13,6 +13,7 @@ pub mod model;
 /// What a download is called on disk.
 pub mod naming;
 pub mod paths;
+pub mod releases;
 /// DNS with a budget of its own, and addresses this machine can reach.
 pub mod resolve;
 /// What a failed download calls for, decided without carrying any of it out.

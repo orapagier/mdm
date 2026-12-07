@@ -24,16 +24,18 @@
 //! Over loopback rather than the network, so this is an ordinary test.
 
 use mdm_core::engine::Engine;
-use mdm_core::model::{Job, Settings, Status};
+use mdm_core::model::{Job, Queue, Settings, Status};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 /// Big enough that the fetcher would want several connections for it, so the
 /// held-connection path is exercised rather than sidestepped by a file small
 /// enough to arrive in one read.
 const SIZE: usize = 512 * 1024;
+const TEST_QUEUE: &str = "single-use-test";
 
 /// What this host says to anyone arriving without a live token: a page, 200,
 /// and no hint in the status line that anything is wrong. Being indistinguishable
@@ -46,13 +48,15 @@ const LANDING: &str = "<!doctype html><title>Download</title><h1>Link expired</h
 /// request after it with the landing page. `/always/<anything>` answers every
 /// request with the file — the host that was put on the list by one bad
 /// capture and has been refused ever since.
-async fn spawn_host() -> (String, Arc<AtomicUsize>) {
+async fn spawn_host() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
+    let release_body = Arc::new(Notify::new());
+    let gate = release_body.clone();
 
     tokio::spawn(async move {
         loop {
@@ -60,6 +64,7 @@ async fn spawn_host() -> (String, Arc<AtomicUsize>) {
                 return;
             };
             let hits = counted.clone();
+            let gate = gate.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 8192];
                 let n = match sock.read(&mut buf).await {
@@ -98,6 +103,9 @@ async fn spawn_host() -> (String, Arc<AtomicUsize>) {
                     return;
                 }
                 if !spent {
+                    if path == "/always/token-a" {
+                        gate.notified().await;
+                    }
                     let _ = sock.write_all(&vec![b'M'; SIZE]).await;
                 }
                 let _ = sock.flush().await;
@@ -105,7 +113,7 @@ async fn spawn_host() -> (String, Arc<AtomicUsize>) {
         }
     });
 
-    (format!("http://{addr}"), hits)
+    (format!("http://{addr}"), hits, release_body)
 }
 
 /// A capture as the extension sends one: the browser has already asked, so
@@ -115,6 +123,7 @@ fn capture(url: &str) -> Job {
     serde_json::from_value(serde_json::json!({
         "url": url,
         "source": "downloads",
+        "queue": TEST_QUEUE,
         "reason": "downloads API",
     }))
     .expect("a job with a url and a source is a valid job")
@@ -151,7 +160,7 @@ async fn a_single_use_host_is_asked_rather_than_assumed_about() {
         std::env::set_var(var, &tmp);
     }
 
-    let (base, hits) = spawn_host().await;
+    let (base, hits, release_body) = spawn_host().await;
 
     let settings = Settings {
         download_dir: tmp.to_string_lossy().into_owned(),
@@ -161,6 +170,12 @@ async fn a_single_use_host_is_asked_rather_than_assumed_about() {
         ..Settings::default()
     };
     let engine = Engine::start(settings).await.expect("engine starts");
+    let mut queue = Queue {
+        name: TEST_QUEUE.into(),
+        max_concurrent: 1,
+        ..Queue::default()
+    };
+    engine.save_queue(&queue).unwrap();
 
     /* The host that only looked single-use. This is the case that used to be
      * refused for good, and it is the one people notice. */
@@ -169,6 +184,34 @@ async fn a_single_use_host_is_asked_rather_than_assumed_about() {
         .await
         .expect("preempt does not error on a live address")
         .expect("a live address is a download, not a page");
+    let waiting = format!("{base}/once/not-yet-requested");
+    let error = engine.preempt(capture(&waiting)).await.unwrap_err();
+    assert!(error.to_string().contains("queue is full"));
+    queue.enabled = false;
+    engine.save_queue(&queue).unwrap();
+    let error = engine.preempt(capture(&waiting)).await.unwrap_err();
+    assert!(error.to_string().contains("queue is closed"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "declining spent a token");
+
+    // Observe two scheduler ticks with the response still open. Even a tick
+    // that was in progress when the schedule changed has now finished.
+    let mut snapshots = engine.subscribe();
+    for _ in 0..2 {
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), snapshots.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .downloads
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap()
+                .status,
+            Status::Active
+        );
+    }
+    release_body.notify_one();
     assert_eq!(
         settle(&engine, id).await,
         Status::Complete,
@@ -188,6 +231,8 @@ async fn a_single_use_host_is_asked_rather_than_assumed_about() {
      * and the second gets the landing page. Declining is the whole of the
      * correct behaviour here: the browser is still holding the file. */
     let url = format!("{base}/once/token-b");
+    queue.enabled = true;
+    engine.save_queue(&queue).unwrap();
     let spend = reqwest::get(&url).await.expect("the browser's own request");
     assert_eq!(spend.status(), 200);
     let _ = spend.bytes().await;

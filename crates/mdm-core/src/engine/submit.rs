@@ -6,8 +6,8 @@ use super::*;
 impl Engine {
     /// Accept a job from the extension, the UI or the CLI.
     ///
-    /// Returns the new row id. Dispatch happens here when the queue window is
-    /// open; otherwise the row sits at `Queued` for the scheduler to pick up.
+    /// Returns the row id. The scheduler starts queued jobs when their window
+    /// opens and a slot is free.
     pub async fn submit(&self, job: Job) -> Result<i64> {
         // A password has no business sitting in the download list, being
         // logged, or being read over someone's shoulder. If the link arrived
@@ -15,7 +15,26 @@ impl Engine {
         // link is typed — it moves into the request headers, where every other
         // credential this app handles already lives, and the URL is kept and
         // shown without it.
-        let job = strip_userinfo(job);
+        let mut job = strip_userinfo(job);
+        let queue = job.queue.as_deref().unwrap_or("main");
+        anyhow::ensure!(
+            self.queues()?.iter().any(|q| q.name == queue),
+            "Unknown download queue"
+        );
+        if let Some(hash) = job.expected_sha256.as_mut() {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("Expected SHA-256 must contain 64 hexadecimal digits");
+            }
+            hash.make_ascii_lowercase();
+            if !matches!(url::Url::parse(&job.url)?.scheme(), "http" | "https")
+                || job.data.is_some()
+                || job.use_ytdlp == Some(true)
+                || crate::stream::looks_like_manifest(&job.url, &job.mime)
+            {
+                bail!("Publisher verification requires a direct HTTP file");
+            }
+            job.use_ytdlp = Some(false);
+        }
         // Clicking the same link twice must not start a rival download: two
         // of them racing for one name, and settling it by numbering the
         // second, is how you end up with one finished copy and one abandoned
@@ -28,6 +47,9 @@ impl Engine {
             .store
             .find_unfinished_target(&job.url, job.format_id.as_deref())?;
         if let Some(existing) = existing {
+            if job.expected_sha256.is_some() && existing.expected_sha256 != job.expected_sha256 {
+                bail!("An unfinished download already uses this address with a different checksum policy");
+            }
             log::info!(
                 "#{} already has {} — reusing that row rather than duplicating it",
                 existing.id,
@@ -80,7 +102,7 @@ impl Engine {
             filename: filename.clone(),
             directory: directory.to_string_lossy().into_owned(),
             category: category.to_owned(),
-            status: Status::Queued,
+            status: Status::Paused,
             total_bytes: job.size,
             completed_bytes: 0,
             download_speed: 0,
@@ -92,12 +114,15 @@ impl Engine {
             sha256: None,
             created_at: now(),
             finished_at: None,
-            queue: "main".into(),
+            queue: queue.into(),
             use_ytdlp,
             no_native: false,
             output_name,
             format_id: job.format_id.clone(),
             mirrors: job.mirrors.clone(),
+            expected_sha256: job.expected_sha256.clone(),
+            refreshed: false,
+            transfer_limits: None,
         };
         if let Some(bytes) = &blob {
             // The only honest size there is: what the page actually handed over.
@@ -119,24 +144,9 @@ impl Engine {
             }
         }
 
-        if job.start_paused {
-            // "Download Later": recorded and visible, but nothing is fetched
-            // until the user presses play.
-            self.store.set_status(id, Status::Paused, None)?;
-            self.broadcast().await;
-            return Ok(id);
+        if !job.start_paused {
+            self.store.set_status(id, Status::Queued, None)?;
         }
-
-        if self.queue_window_open(&record.queue)? {
-            if let Err(e) = self.dispatch(&record, &job).await {
-                log::error!("dispatch of #{id} failed: {e:#}");
-                self.store
-                    .set_status(id, Status::Failed, Some(&format!("{e:#}")))?;
-            }
-        } else {
-            self.scheduler_held.lock().unwrap().insert(id);
-        }
-
         self.broadcast().await;
         Ok(id)
     }
@@ -242,6 +252,21 @@ impl Engine {
     /// Nothing about this is a guess that could cost the user the file: every
     /// answer other than `Ok(Some)` leaves the browser exactly where it was.
     pub async fn preempt(&self, mut job: Job) -> Result<Option<i64>> {
+        // Once we ask for this response we must finish it. Decide whether
+        // the queue can take it while the browser can still keep the click.
+        let name = job.queue.as_deref().unwrap_or("main");
+        let queue = self
+            .queues()?
+            .into_iter()
+            .find(|q| q.name == name)
+            .context("Unknown download queue")?;
+        anyhow::ensure!(
+            rules::queue_open_at(&queue, local_minute_of_day(), local_weekday()),
+            "The download queue is closed. Leaving this one-use link to the browser."
+        );
+        let _slot = self
+            .reserve_queue_slot(&queue)?
+            .context("The download queue is full. Leaving this one-use link to the browser.")?;
         let settings = self.settings();
         let mut spec = fetch::Spec::new(job.url.clone(), PathBuf::new());
         spec.headers = job.headers.clone();

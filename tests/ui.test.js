@@ -46,13 +46,22 @@ function setup() {
     confirm: (message) => { prompts.push(message); return context.confirmResult; },
     setTimeout: () => 0, clearTimeout: () => {},
   });
-  for (const file of ["format.js", "app.js"]) {
+  for (const file of ["format.js", "imports.js", "app.js"]) {
     const source = fs.readFileSync(path.join(__dirname, "../ui", file), "utf8");
     // Defer only the startup call; all application functions remain unmodified.
     vm.runInContext(source.replace('init().catch((e) => toast(`Startup failed: ${e}`));', ''), context);
   }
   return { context, calls, prompts, elements };
 }
+
+test("release imports preserve the publisher hash and reject a malformed SHA-256", () => {
+  const { context } = setup();
+  const asset = { name: "app.zip", browser_download_url: "https://example.com/app.zip", size: 5 };
+  const hex = "AB".repeat(32);
+  assert.equal(context.releaseFile({ ...asset, digest: "sha256:" + hex }).digest, hex.toLowerCase());
+  assert.equal(context.releaseFile({ ...asset, digest: null }).digest, "");
+  assert.throws(() => context.releaseFile({ ...asset, digest: "sha256:bad" }), /Invalid SHA-256 for app.zip/);
+});
 
 function row() {
   const refs = {};

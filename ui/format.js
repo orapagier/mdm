@@ -10,6 +10,11 @@
 
 const $ = (id) => document.getElementById(id);
 
+function fillQueues(select, queues, selected = "main") {
+  select.replaceChildren(...queues.map(q => new Option(q.name === "main" ? "Main" : q.name, q.name)));
+  select.value = selected;
+}
+
 function bytes(n) {
   if (n === null || n === undefined || n < 0) return "—";
   const u = ["B", "KB", "MB", "GB", "TB"];

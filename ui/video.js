@@ -1045,18 +1045,26 @@ async function start(paused) {
   // window is closed — so starting it is a resume, not a new submission.
   if (pendingCapture !== null) {
     const id = pendingCapture;
-    if (paused) return closeWindow(); // "Download Later" is what it already is
+    try {
+      const queue = $("vid-queue").value || "main";
+      if (paused) {
+        await invoke("assign_queue", { id, queue });
+        return closeWindow();
+      }
+      await invoke("start_capture", {
+        id, queue,
+        directory: $("vid-dir").value.trim() || null,
+        filename: $("vid-name").value.trim() || null,
+      });
+    } catch (e) {
+      return toast(String(e));
+    }
     pendingCapture = null;
     $("pick-actions").hidden = true;
     $("vid-save").hidden = true;
     watching = id;
     $("dl-strip").hidden = false;
     clearStrip();
-    await call("start_capture", {
-      id,
-      directory: $("vid-dir").value.trim() || null,
-      filename: $("vid-name").value.trim() || null,
-    });
     const snap = await invoke("get_snapshot").catch(() => null);
     if (snap) render(snap);
     fitWindow();
@@ -1071,6 +1079,7 @@ async function start(paused) {
   const carrying = directMedia && directMedia.url === url ? directMedia : null;
 
   const id = await call("add_download", {
+    queue: $("vid-queue").value || null,
     url,
     directory: $("vid-dir").value.trim() || null,
     // A direct media URL has nothing to extract; handing it to yt-dlp would
@@ -1350,6 +1359,14 @@ function setKind(kind) {
 async function handleRequest(request) {
   if (!request || request.id <= lastRequestId) return;
   lastRequestId = request.id;
+  const queueRequest = request.id;
+  fillQueues($("vid-queue"), [{ name: "main" }]);
+  $("vid-queue-label").hidden = true;
+  invoke("get_queues").then(queues => {
+    if (lastRequestId !== queueRequest) return;
+    fillQueues($("vid-queue"), queues);
+    $("vid-queue-label").hidden = queues.length < 2;
+  }).catch(() => {});
 
   // A new request is a new question, so the strip for the last one goes: the
   // user asked about another download, not for a report on the previous one.

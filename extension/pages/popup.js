@@ -43,6 +43,23 @@ async function init() {
   $("status").textContent = state.connected
     ? "Connected to MDM."
     : "MDM is not running — downloads stay in the browser.";
+  const host = state.hostPort ? "port open" : "unavailable";
+  const desktop = state.connected ? "answered" : "no reply";
+  const advice = state.connected ? "The browser handoff is ready." : state.hostPort ?
+    "Open MDM and reopen this popup to test the desktop connection." :
+    "Open MDM Settings → General → Set up extension and check this browser’s installation.";
+  const report = [
+    "MDM browser integration " + browser.runtime.getManifest().version,
+    "Browser: " + (/Firefox\//.test(navigator.userAgent) ? "Firefox" : "Chromium"),
+    "Native host: " + host, "Desktop: " + desktop,
+    "Last successful check this session: " + (state.lastDesktopPing || "none"), advice,
+  ].join("\n");
+  $("diagnosis").textContent = report;
+  $("diagnosis").style.whiteSpace = "pre-line";
+  $("copy-diagnosis").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(report); $("copy-diagnosis").textContent = "Copied"; }
+    catch { $("copy-diagnosis").textContent = "Select the report to copy"; }
+  });
   $("enabled").checked = state.cfg.enabled;
 
   const list = $("media");

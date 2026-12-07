@@ -36,6 +36,11 @@ impl Engine {
             }
             return self.dispatch_blob(d, &stash).await;
         }
+        if d.refreshed || d.expected_sha256.is_some() {
+            return self
+                .dispatch_fetch(d, &self.settings(), Fetcher::Direct)
+                .await;
+        }
         if d.use_ytdlp {
             return self.dispatch_ytdlp(d, job).await;
         }
@@ -103,10 +108,13 @@ impl Engine {
     ) -> Result<()> {
         let mut spec = fetch::Spec::new(d.url.clone(), &d.directory);
         spec.mirrors = d.mirrors.clone();
+        spec.expected_sha256 = d.expected_sha256.clone();
+        spec.refreshed = d.refreshed;
         spec.filename = Some(d.filename.clone());
         spec.headers = d.headers.clone();
         spec.referrer = Some(d.referrer.clone()).filter(|r| !r.is_empty());
         spec.max_speed = settings.max_speed_per_download;
+        spec.bandwidth = Some(self.bandwidth.clone());
         spec.retries = settings.retry_limit;
         spec.proxy = settings.proxy.clone();
         // A capture from the browser already carries the session that was
@@ -127,6 +135,15 @@ impl Engine {
             max: settings.connections,
         };
 
+        let held_response = matches!(how, Fetcher::Held(_));
+        let limits = (held_response || matches!(how, Fetcher::Direct)).then(|| {
+            tokio::sync::watch::channel((
+                spec.max_speed,
+                settings.connections.clamp(1, fetch::MAX_CONNECTIONS),
+            ))
+            .0
+        });
+        spec.live_limits = limits.clone();
         let (tx, mut rx) = mpsc::channel(64);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Named before it is spent: `Held` carries the open response into the
@@ -158,6 +175,8 @@ impl Engine {
         self.fetch_jobs.lock().unwrap().insert(
             d.id,
             FetchState {
+                held_response,
+                limits,
                 downloaded: 0,
                 total: d.total_bytes,
                 speed: 0,

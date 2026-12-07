@@ -122,6 +122,9 @@ pub struct Candidate {
 #[derive(Debug, Clone)]
 pub enum UiRequest {
     Focus,
+    RefreshLink {
+        url: String,
+    },
     Batch {
         links: Vec<Link>,
         page_url: String,
@@ -498,6 +501,12 @@ async fn dispatch(msg: &Value, engine: &Arc<Engine>, ui: &mpsc::Sender<UiRequest
 
         // Batch and media open a picker in the window rather than queueing
         // blindly — a page can easily have hundreds of links.
+        "refreshLink" => {
+            let url = str_field(msg, "url");
+            let ok = url::Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+            let accepted = ok && ui.send(UiRequest::RefreshLink { url }).await.is_ok();
+            json!({ "accepted": accepted })
+        }
         "batch" => {
             let links: Vec<Link> =
                 serde_json::from_value(msg.get("links").cloned().unwrap_or(json!([])))

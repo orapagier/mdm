@@ -24,6 +24,14 @@ browser ──webRequest/downloads──▶ extension ──native messaging─�
                                                           manifests in JS)
 ```
 
+## Managing transfers
+
+- **Renew an expired link.** Open a paused or failed direct file’s **Details → Refresh link**, or right-click its replacement link in the browser and choose **Use link to refresh an MDM download**. Choose the original job. MDM can reuse saved ranges when the server still serves the same path on the same origin with a matching strong ETag and length.
+- **Choose files and verify them.** In **Add URL**, enter a publisher’s SHA-256 for a direct file, import a Metalink 4 file, or paste a public GitHub release URL ending in `/releases/latest` or `/releases/tag/<tag>`. Pick the assets to queue. A completed file marked **Verified SHA-256** matched the expected digest before MDM gave it its final filename.
+- **Schedule downloads.** Create a queue in **Settings → Schedule**, choose its hours and concurrency, and select it when adding or capturing files. For an overnight window, select the day on which the window starts. A closed or full queue leaves a new one-use link with the browser. If MDM already holds the response when the window closes, it finishes that file.
+- **Adjust bandwidth.** Choose an **HTTP limit** in the library footer, or change one running native HTTP file’s speed and connection ceiling in **Details**. **Use current defaults** restores the per-file settings for that run.
+- **Check the browser connection.** Open **Connection details** in the extension popup to see whether the native host and desktop app are reachable and copy a diagnostic report.
+
 ## Installing the browser extension
 
 The extension is the half that watches the browser, and every way of installing

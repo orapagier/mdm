@@ -19,6 +19,7 @@ let search = "";
    it to the same code the live events reach. */
 let showBatch = () => {};
 let showMedia = () => {};
+let showFiles = () => {};
 
 function visible(d) {
   if (search && ![d.filename, d.url, d.category].some((v) =>
@@ -42,14 +43,25 @@ function render() {
   const items = snapshot.downloads.filter(visible);
 
   $("empty").hidden = items.length > 0;
-  $("empty").textContent = search
-    ? "No matching downloads. Try another name or URL, or change the selected filter."
-    : filter.kind !== "all"
-      ? "No downloads in this view. Choose All to see your library."
-      : "Add a URL or video to get started. Downloads captured by the browser extension appear here.";
-  const count = `${items.length} of ${snapshot.downloads.length} downloads`;
+  $("download-table").hidden = items.length === 0;
+  if (!items.length) {
+    $("empty-title").textContent = search ? "No matches" :
+      filter.kind === "all" ? "No downloads yet" : "No downloads in this view";
+    $("empty-help").textContent = search ? "Try a different name, URL or category." :
+      filter.kind === "all" ? "Add a URL or capture a download from your browser." :
+      "Choose All downloads to see the rest of your library.";
+  }
+  const total = snapshot.downloads.length;
+  const count = (items.length === total ? total : `${items.length} of ${total}`) +
+    (total === 1 ? " download" : " downloads");
   if ($("list-count").textContent !== count) $("list-count").textContent = count;
   $("stat-speed").textContent = rate(snapshot.globalSpeed);
+  const cap = snapshot.httpLimit || 0;
+  const selectedLimit = $("http-limit");
+  selectedLimit.options[0].textContent = settings?.maxSpeed ? `Configured · ${rate(settings.maxSpeed)}` : "Configured · unlimited";
+  if (Number(selectedLimit.value) !== cap || (selectedLimit.value === "" && cap !== (settings?.maxSpeed || 0))) {
+    selectedLimit.value = cap === (settings?.maxSpeed || 0) ? "" : String(cap);
+  }
   $("c-active").textContent = snapshot.active || "";
   $("c-queued").textContent = snapshot.queued || "";
 
@@ -122,6 +134,7 @@ function updateRow(entry, d) {
   refs.file.title = `${d.filename}\n${d.url}`;
 
   const parts = [d.category];
+  if (d.queue && d.queue !== "main") parts.push(d.queue);
   if (d.status === "failed" && d.error) parts.push(d.error);
   // A queued row only carries a reason when an attempt failed and another is
   // pending. Showing "queued" instead would make a download that is actively
@@ -147,8 +160,8 @@ function updateRow(entry, d) {
     (d.status === "complete" ? " done" : d.status === "failed" ? " err" :
      d.status === "active" ? "" : " idle");
   refs.pct.textContent =
-    d.status === "complete" ? "Done"
-    : d.totalBytes > 0 ? `${(pct * 100).toFixed(1)}% of ${bytes(d.totalBytes)}`
+    d.status === "complete" ? (d.expectedSha256 ? "Verified SHA-256" : "Completed")
+    : d.totalBytes > 0 ? `${(pct * 100).toFixed(1)}%`
     : bytes(d.completedBytes);
 
   refs.speed.textContent = d.status === "active" ? rate(d.downloadSpeed) : "—";
@@ -157,7 +170,7 @@ function updateRow(entry, d) {
   // Buttons only change when the status does, so skip the churn otherwise.
   // The digest lands after completion, so it has to take part in the key or
   // the copy button would never appear.
-  const signature = d.status + (d.sha256 ? ":hashed" : "");
+  const signature = d.status + (d.transferLimits ? ":limits" : "") + (d.sha256 ? ":hashed" : "");
   if (refs.lastSignature !== signature) {
     refs.lastSignature = signature;
     refs.actions.replaceChildren(...actionsFor(() => entry.download));
@@ -183,15 +196,15 @@ function actionsFor(current) {
   const out = [];
 
   if (d.status === "active" || d.status === "queued") {
-    out.push(make("❚❚", "Pause", (d) => call("pause", { id: d.id })));
+    out.push(make("Pause", "Pause", (d) => call("pause", { id: d.id })));
   } else if (d.status === "paused") {
-    out.push(make("▶", "Resume", (d) => call("resume", { id: d.id })));
+    out.push(make("Resume", "Resume", (d) => call("resume", { id: d.id })));
   } else if (d.status === "failed") {
-    out.push(make("↻", "Retry", (d) => call("retry", { id: d.id })));
+    out.push(make("Retry", "Retry", (d) => call("retry", { id: d.id })));
   } else if (d.status === "complete") {
-    out.push(make("↗", "Open file", (d) =>
+    out.push(make("Open", "Open file", (d) =>
       call("open_path", { path: `${d.directory}/${d.filename}`, reveal: false })));
-    out.push(make("🗀", "Open folder", (d) =>
+    out.push(make("Folder", "Open folder", (d) =>
       call("open_path", { path: `${d.directory}/${d.filename}`, reveal: true })));
     if (d.sha256) {
       out.push(make("#", "Copy SHA-256", async (d) => {
@@ -207,6 +220,9 @@ function actionsFor(current) {
     }
   }
 
+  if (d.transferLimits || ["paused", "failed"].includes(d.status)) {
+    out.push(make("Details", "Transfer details", (d) => openTransfer(d)));
+  }
   out.push(make("✕", "Remove", async (d) => {
     const deleteFile = d.status !== "complete" && d.completedBytes > 0;
     const message = deleteFile
@@ -226,6 +242,7 @@ function renderCategories() {
   }
   const host = $("nav-categories");
   const wanted = [...counts.keys()].sort();
+  $("categories-label").hidden = !wanted.length;
   if (host.dataset.keys === JSON.stringify(wanted)) {
     for (const btn of host.children) {
       btn.querySelector(".count").textContent = counts.get(btn.dataset.value) || "";
@@ -252,6 +269,7 @@ function selectFilter(button, kind, value) {
   document.querySelectorAll(".nav.active").forEach((n) => n.classList.remove("active"));
   button.classList.add("active");
   filter = { kind, value };
+  $("view-title").textContent = value || button.firstChild.textContent.trim();
   render();
 }
 
@@ -329,6 +347,45 @@ function wireDialogSubmit(dlg, save) {
   });
 }
 
+let editingTransfer = null;
+async function openTransfer(d) {
+  const queues = await call("get_queues");
+  editingTransfer = d;
+  $("transfer-name").textContent = d.filename;
+  $("transfer-status").textContent = d.error || d.status;
+  $("transfer-queue-label").hidden = !!d.transferLimits;
+  fillQueues($("transfer-queue"), queues, d.queue);
+  $("transfer-limits").hidden = !d.transferLimits;
+  $("transfer-speed").disabled = $("transfer-connections").disabled = !d.transferLimits;
+  if (d.transferLimits) {
+    $("transfer-speed").value = Math.round(d.transferLimits[0] / 1024);
+    $("transfer-connections").value = d.transferLimits[1];
+  }
+  $("transfer-refresh").hidden = !canRefresh(d);
+  $("dlg-transfer").showModal();
+}
+
+function canRefresh(d) {
+  return ["paused", "failed"].includes(d.status) && !d.useYtdlp && /^https?:/i.test(d.url);
+}
+
+function openRefresh(id, address = "") {
+  const targets = snapshot.downloads.filter(canRefresh);
+  if (!targets.length) return toast("No paused or failed HTTP download to refresh.");
+  const dlg = $("dlg-refresh");
+  const selected = id || (dlg.open && Number($("refresh-target").value));
+  $("refresh-target").replaceChildren(...targets.map(d => new Option(d.filename, String(d.id))));
+  if (targets.some(d => d.id === selected)) $("refresh-target").value = String(selected);
+  $("refresh-url").value = address;
+  updateOriginalPage();
+  if (!dlg.open) dlg.showModal();
+}
+
+function updateOriginalPage() {
+  const d = snapshot.downloads.find(d => d.id === Number($("refresh-target").value));
+  $("refresh-page").hidden = !/^https?:\/\//i.test(d?.referrer || "");
+}
+
 function wireAddDialog() {
   const dlg = $("dlg-add");
   $("btn-add").addEventListener("click", async () => {
@@ -336,7 +393,13 @@ function wireAddDialog() {
     const clip = await invoke("read_clipboard_url").catch(() => null);
     $("add-url").value = clip || "";
     $("add-dir").value = "";
+    $("add-hash").value = "";
+    $("add-metalink").value = "";
+    $("import-error").textContent = "";
     $("add-ytdlp").checked = false;
+    const queues = await call("get_queues");
+    fillQueues($("add-queue"), queues);
+    $("add-queue-label").hidden = queues.length < 2;
     dlg.showModal();
   });
 
@@ -345,9 +408,28 @@ function wireAddDialog() {
     if (dir) $("add-dir").value = dir;
   });
 
+  $("add-metalink").addEventListener("change", async () => {
+    try {
+      const file = $("add-metalink").files[0];
+      if (!file) return;
+      if (file.size > 5 * 1024 * 1024) throw new Error("Choose a Metalink smaller than 5 MB.");
+      const files = metalinkFiles(await file.text());
+      dlg.close();
+      showFiles(file.name, files, $("add-dir").value.trim());
+    } catch (e) { $("import-error").textContent = e.message; }
+    $("add-metalink").value = "";
+  });
+
   wireDialogSubmit(dlg, async () => {
     const url = $("add-url").value.trim();
     if (!url) return;
+    if (isReleasePage(url) && !$("add-ytdlp").checked) {
+      if ($("add-hash").value) throw new Error("For a release page, choose the asset first. To enter a hash, paste its direct file URL.");
+      const assets = await call("release_assets", { url });
+      if (!assets.length) throw new Error("This release has no uploaded assets.");
+      showFiles("Release assets", assets.map(releaseFile), $("add-dir").value.trim());
+      return;
+    }
     await call("add_download", {
       url,
       directory: $("add-dir").value.trim() || null,
@@ -356,6 +438,8 @@ function wireAddDialog() {
       // so an unticked box says nothing and the engine decides.
       useYtdlp: $("add-ytdlp").checked || null,
       formatId: null,
+      expectedSha256: $("add-hash").value.trim() || null,
+      queue: $("add-queue").value || "main",
       filename: null,
     });
     toast("Queued");
@@ -365,6 +449,8 @@ function wireAddDialog() {
 function wireBatchDialog() {
   const dlg = $("dlg-batch");
   let links = [];
+  let importDir = "";
+  let importQueue = "main";
 
   function selectionCount() {
     const selected = links.filter((l) => l.selected !== false).length;
@@ -376,14 +462,15 @@ function wireBatchDialog() {
     selectionCount();
     const needle = $("batch-filter").value.trim().toLowerCase();
     const shown = needle
-      ? links.filter((l) => l.url.toLowerCase().includes(needle))
+      ? links.filter((l) => (l.url + " " + (l.name || "")).toLowerCase().includes(needle))
       : links;
     $("batch-list").replaceChildren(
       ...shown.map((l) => {
         const row = document.createElement("label");
         row.className = "batch-item";
         row.innerHTML = `<input type="checkbox"><span class="url"></span>`;
-        row.querySelector(".url").textContent = l.url;
+        row.querySelector(".url").textContent = l.asset ?
+          [l.name || l.url, bytes(l.size), l.digest ? "Publisher SHA-256" : "No publisher hash"].join(" · ") : l.url;
         row.querySelector(".url").title = l.text || l.url;
         row.querySelector("input").checked = l.selected !== false;
         row.querySelector("input").addEventListener("change", (e) => {
@@ -394,6 +481,16 @@ function wireBatchDialog() {
       })
     );
   }
+
+  showFiles = (title, files, dir) => {
+    links = files.map(file => ({ ...file, selected: files.length === 1, asset: true }));
+    importDir = dir;
+    importQueue = $("add-queue").value || "main";
+    $("batch-title").textContent = title;
+    $("batch-filter").value = "";
+    draw();
+    if (!dlg.open) dlg.showModal();
+  };
 
   showBatch = (payload) => {
     links = (payload.links || []).map((l) => ({ ...l, selected: true }));
@@ -435,6 +532,21 @@ function wireBatchDialog() {
   });
 
   wireDialogSubmit(dlg, async () => {
+    if (links.some(l => l.asset)) {
+      const selection = links.filter(l => l.selected);
+      const errors = [];
+      for (const file of selection) {
+        try {
+          await invoke("add_download", { url: file.url, filename: file.name || null, directory: importDir || null,
+            expectedSha256: file.digest || null, queue: importQueue, size: file.size, mirrors: file.mirrors || [], useYtdlp: false });
+          links = links.filter(l => l !== file);
+        } catch (error) { errors.push(String(error)); }
+      }
+      draw();
+      if (errors.length) throw new Error(errors.join("\n"));
+      toast(`Queued ${selection.length} files`);
+      return;
+    }
     const urls = links.filter((l) => l.selected !== false).map((l) => l.url);
     if (!urls.length) return;
     const failures = await call("add_many", { urls, directory: null });
@@ -466,7 +578,88 @@ function timeToMinutes(value) {
 function wireSettingsDialog() {
   const dlg = $("dlg-settings");
   const KB = 1024;
-  let mainQueue = null;
+  let drafts = [];
+  let currentQueue = null;
+  let savedQueues = new Map();
+
+  function showQueue(queue) {
+    currentQueue = queue;
+    fillQueues($("q-select"), drafts, queue.name);
+    const windowed = queue.startMinute != null && queue.stopMinute != null;
+    $("q-enabled").checked = windowed;
+    $("schedule-window").disabled = !windowed;
+    $("q-start").value = windowed ? minutesToTime(queue.startMinute) : "23:00";
+    $("q-stop").value = windowed ? minutesToTime(queue.stopMinute) : "06:00";
+    $("q-cap-label").hidden = $("q-cap").disabled = queue.name === "main";
+    $("q-cap").value = queue.maxConcurrent;
+    for (const input of $("q-days").querySelectorAll("input")) {
+      input.checked = queue.days.includes(Number(input.dataset.day));
+    }
+  }
+
+  function captureQueue() {
+    const on = $("q-enabled").checked;
+    const start = timeToMinutes($("q-start").value);
+    const stop = timeToMinutes($("q-stop").value);
+    if (on && (start == null || stop == null)) throw new Error("Choose a start and stop time.");
+    if (!$("q-cap").checkValidity()) throw new Error("Choose a queue limit between 1 and 20.");
+    Object.assign(currentQueue, {
+      startMinute: on ? start : null, stopMinute: on ? stop : null,
+      maxConcurrent: currentQueue.name === "main" ? clamp(+$("s-concurrent").value, 1, 20) : clamp(+$("q-cap").value, 1, 20),
+      days: [...$("q-days").querySelectorAll("input:checked")].map(i => Number(i.dataset.day))
+    });
+  }
+  $("q-select").addEventListener("change", () => {
+    try { captureQueue(); showQueue(drafts.find(q => q.name === $("q-select").value)); }
+    catch (e) { $("q-select").value = currentQueue.name; toast(e.message); }
+  });
+  $("q-create").addEventListener("click", () => {
+    const name = $("q-name").value.trim();
+    if (!name || drafts.some(q => q.name.toLowerCase() === name.toLowerCase())) return toast("Choose a new queue name.");
+    try { captureQueue(); } catch (e) { return toast(e.message); }
+    const q = {name, enabled: true, days: [], startMinute: null, stopMinute: null, maxConcurrent: 1};
+    drafts.push(q);
+    showQueue(q);
+    $("q-name").value = "";
+    $("q-new").open = false;
+  });
+  const tabs = [...dlg.querySelectorAll('[role="tab"]')];
+  const settingsBody = dlg.querySelector(".settings-body");
+  function selectTab(selected) {
+    for (const tab of tabs) {
+      const active = tab === selected;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      $(tab.getAttribute("aria-controls")).hidden = !active;
+    }
+    settingsBody.scrollTop = 0;
+  }
+  for (const [i, tab] of tabs.entries()) {
+    tab.addEventListener("click", () => selectTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      const next = {
+        ArrowLeft: (i + tabs.length - 1) % tabs.length,
+        ArrowRight: (i + 1) % tabs.length,
+        Home: 0, End: tabs.length - 1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      selectTab(tabs[next]);
+      tabs[next].focus();
+    });
+  }
+  // Native form validation must be able to focus a field even after switching tabs.
+  dlg.addEventListener("invalid", (event) => {
+    if (event.target !== dlg.querySelector("input:invalid")) return;
+    const panel = event.target.closest('[role="tabpanel"]');
+    if (!panel) return;
+    selectTab($(panel.getAttribute("aria-labelledby")));
+    const details = event.target.closest("details");
+    if (details) details.open = true;
+  }, true);
+  $("q-enabled").addEventListener("change", () => {
+    $("schedule-window").disabled = !$("q-enabled").checked;
+  });
 
   // Edited as a copy: a login removed and then Cancel pressed must come back.
   let credentials = [];
@@ -528,7 +721,16 @@ function wireSettingsDialog() {
   );
 
   $("btn-settings").addEventListener("click", async () => {
-    settings = await invoke("get_settings");
+    let queues;
+    try {
+      [settings, queues] = await Promise.all([invoke("get_settings"), invoke("get_queues")]);
+    } catch (e) {
+      toast(`Could not load settings: ${e}`);
+      return;
+    }
+    if (dlg.open) return;
+    selectTab(tabs[0]);
+    dlg.querySelector(".advanced-prefs").open = false;
     $("s-dir").value = settings.downloadDir;
     $("s-categorize").checked = settings.categorize;
     $("s-connections").value = settings.connections;
@@ -540,6 +742,9 @@ function wireSettingsDialog() {
     $("s-proxy").value = settings.proxy || "";
     $("s-singleuse").value = (settings.singleUseHosts || []).join(", ");
     credentials = (settings.credentials || []).map((c) => ({ ...c }));
+    $("s-cred-host").value = "";
+    $("s-cred-user").value = "";
+    $("s-cred-pass").value = "";
     renderCredentials();
     $("s-format").value = settings.ytdlpFormat;
     $("s-cookies").value = settings.ytdlpCookiesFrom || "";
@@ -549,20 +754,14 @@ function wireSettingsDialog() {
     $("s-notify").checked = settings.notify;
     $("s-clipboard").checked = settings.clipboardWatch;
 
-    const queues = await invoke("get_queues").catch(() => []);
-    mainQueue = queues.find((q) => q.name === "main") || {
-      name: "main", enabled: true, startMinute: null, stopMinute: null,
-      days: [], maxConcurrent: settings.maxConcurrent,
-    };
-    // A window is "on" only when both ends are set; `enabled` alone governs
-    // whether the queue runs at all, which is a different thing.
-    const windowed = mainQueue.startMinute !== null && mainQueue.stopMinute !== null;
-    $("q-enabled").checked = windowed;
-    $("q-start").value = windowed ? minutesToTime(mainQueue.startMinute) : "23:00";
-    $("q-stop").value = windowed ? minutesToTime(mainQueue.stopMinute) : "06:00";
-    for (const input of $("q-days").querySelectorAll("input")) {
-      input.checked = mainQueue.days.includes(Number(input.dataset.day));
-    }
+    drafts = queues;
+    savedQueues = new Map(queues.map(q => [q.name, JSON.stringify(q)]));
+    const main = drafts.find(q => q.name === "main") || {name: "main", enabled: true, days: [],
+      startMinute: null, stopMinute: null, maxConcurrent: settings.maxConcurrent};
+    if (!drafts.includes(main)) drafts.push(main);
+    $("q-new").open = false;
+    $("q-name").value = "";
+    showQueue(main);
     dlg.showModal();
   });
 
@@ -703,12 +902,7 @@ function wireSettingsDialog() {
 
   wireDialogSubmit(dlg, async () => {
     if (!settings) throw new Error("Settings have not loaded. Reopen Settings and try again.");
-    const on = $("q-enabled").checked;
-    const start = timeToMinutes($("q-start").value);
-    const stop = timeToMinutes($("q-stop").value);
-    if (on && (start === null || stop === null)) {
-      throw new Error("Choose both a start and stop time for the schedule.");
-    }
+    captureQueue();
     const next = {
       ...settings,
       downloadDir: $("s-dir").value.trim() || settings.downloadDir,
@@ -741,21 +935,14 @@ function wireSettingsDialog() {
     await call("set_settings", { settings: next });
     settings = next;
 
-    const days = [...$("q-days").querySelectorAll("input")]
-      .filter((i) => i.checked)
-      .map((i) => Number(i.dataset.day));
-    await call("save_queue", {
-      queue: {
-        ...mainQueue,
-        name: "main",
-        enabled: true,
-        // Clearing both ends is how the engine is told "no window".
-        startMinute: on ? start : null,
-        stopMinute: on ? stop : null,
-        days,
-        maxConcurrent: next.maxConcurrent,
-      },
-    });
+    drafts.find(q => q.name === "main").maxConcurrent = next.maxConcurrent;
+    for (const queue of drafts) {
+      const serialized = JSON.stringify(queue);
+      if (savedQueues.get(queue.name) !== serialized) {
+        await call("save_queue", {queue});
+        savedQueues.set(queue.name, serialized);
+      }
+    }
 
     toast("Settings saved");
   });
@@ -793,6 +980,26 @@ async function init() {
   // from the library, so this only has to ask for that window.
   $("btn-video").addEventListener("click", () => call("open_video_window"));
 
+  const actions = document.querySelector(".library-actions");
+  const trigger = actions.querySelector("summary");
+  document.addEventListener("click", (event) => {
+    if (!actions.open) return;
+    if (actions.contains(event.target)) {
+      if (!event.target.closest("button")) return;
+      trigger.focus();
+    }
+    actions.open = false;
+  });
+  actions.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && actions.open) {
+      actions.open = false;
+      trigger.focus();
+    }
+  });
+  actions.addEventListener("focusout", (event) => {
+    if (event.relatedTarget && !actions.contains(event.relatedTarget)) actions.open = false;
+  });
+
   $("btn-pause-all").addEventListener("click", () => call("pause_all"));
   $("btn-resume-all").addEventListener("click", () => call("resume_all"));
   $("btn-clear").addEventListener("click", async () => {
@@ -801,6 +1008,36 @@ async function init() {
     await refresh();
   });
 
+  $("refresh-target").addEventListener("change", updateOriginalPage);
+  $("refresh-page").addEventListener("click", () => call("open_source_page", { id: Number($("refresh-target").value) }));
+  $("transfer-refresh").addEventListener("click", () => {
+    $("dlg-transfer").close();
+    openRefresh(editingTransfer.id);
+  });
+  $("transfer-defaults").addEventListener("click", async () => {
+    const prefs = await call("get_settings");
+    $("transfer-speed").value = Math.round(prefs.maxSpeedPerDownload / 1024);
+    $("transfer-connections").value = prefs.connections;
+  });
+  $("http-limit").addEventListener("change", async e => {
+    await call("set_http_limit", {rate: e.target.value === "" ? null : Number(e.target.value)});
+    await refresh();
+  });
+  wireDialogSubmit($("dlg-transfer"), async () => {
+    const d = editingTransfer;
+    if (d.transferLimits) {
+      await call("set_transfer_limits", {id: d.id, rate: Number($("transfer-speed").value) * 1024,
+        connections: Number($("transfer-connections").value)});
+    } else if ($("transfer-queue").value !== d.queue) {
+      await call("assign_queue", {id: d.id, queue: $("transfer-queue").value});
+    }
+    await refresh();
+  });
+  wireDialogSubmit($("dlg-refresh"), async () => {
+    await call("refresh_link", { id: Number($("refresh-target").value), url: $("refresh-url").value });
+    toast("Replacement verified. Download queued.");
+  });
+  await listen("mdm://refresh-link", async event => { await refresh(); openRefresh(null, event.payload.url); });
   wireAddDialog();
   wireBatchDialog();
   wireSettingsDialog();
@@ -817,7 +1054,8 @@ async function init() {
   // above covers a window that was already up; this covers one built for the
   // message itself.
   const parked = await invoke("take_pending_main").catch(() => null);
-  if (parked?.event === "mdm://batch") showBatch(parked.payload);
+  if (parked?.event === "mdm://refresh-link") openRefresh(null, parked.payload.url);
+  else if (parked?.event === "mdm://batch") showBatch(parked.payload);
   else if (parked?.event === "mdm://media") showMedia(parked.payload);
 
   offerUpdate();

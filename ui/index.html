@@ -8,18 +8,6 @@
 </head>
 <body>
 
-<header class="toolbar">
-  <button id="btn-add" class="primary">Add URL</button>
-  <button id="btn-video">Add video…</button>
-  <div class="sep"></div>
-  <button id="btn-pause-all">Pause all</button>
-  <button id="btn-resume-all">Resume all</button>
-  <button id="btn-clear">Clear finished</button>
-  <div class="grow"></div>
-  <div class="stat" id="stat-speed">0 B/s</div>
-  <button id="btn-settings" title="Settings" aria-label="Settings" class="icon">⚙</button>
-</header>
-
 <!-- Only ever shown when a check has actually found something newer. -->
 <div class="update-bar" id="update-bar" hidden>
   <span id="update-text"></span>
@@ -28,25 +16,42 @@
 </div>
 
 <div class="body">
-  <nav class="sidebar">
+  <nav class="sidebar" aria-label="Download library">
+    <div class="nav-label">Library</div>
     <div class="nav-group">
-      <button class="nav active" data-filter="all">All</button>
+      <button class="nav active" data-filter="all">All downloads</button>
       <button class="nav" data-filter="active">Downloading <span class="count" id="c-active"></span></button>
       <button class="nav" data-filter="queued">Queued <span class="count" id="c-queued"></span></button>
       <button class="nav" data-filter="paused">Paused</button>
       <button class="nav" data-filter="complete">Completed</button>
       <button class="nav" data-filter="failed">Failed</button>
     </div>
-    <div class="nav-label">Categories</div>
+    <div class="nav-label" id="categories-label" hidden>Categories</div>
     <div class="nav-group" id="nav-categories"></div>
+    <div class="sidebar-foot">
+      <button id="btn-settings">Settings</button>
+    </div>
   </nav>
 
   <main>
+    <header class="toolbar">
+      <h1 id="view-title">All downloads</h1>
+      <button id="btn-add" class="primary">Add URL</button>
+      <button id="btn-video">Add video</button>
+    </header>
     <div class="list-tools">
-      <input id="download-search" type="search" aria-label="Search downloads" placeholder="Search name, URL or category…">
-      <span id="list-count" role="status"></span>
+      <input id="download-search" type="search" aria-label="Search downloads by name, URL or category" placeholder="Search downloads…">
+      <details class="library-actions">
+        <summary>Library actions</summary>
+        <div class="action-list">
+          <button id="btn-pause-all">Pause all</button>
+          <button id="btn-resume-all">Resume all</button>
+          <button id="btn-clear">Clear finished</button>
+        </div>
+      </details>
     </div>
-    <table class="list">
+    <div class="list-scroll">
+    <table class="list" id="download-table" aria-labelledby="view-title" hidden>
       <thead>
         <tr>
           <th class="col-name">Name</th>
@@ -59,7 +64,19 @@
       </thead>
       <tbody id="rows"></tbody>
     </table>
-    <p class="empty" id="empty">Nothing here yet. Downloads captured from Firefox appear automatically.</p>
+    <section class="empty" id="empty">
+      <h2 id="empty-title">No downloads yet</h2>
+      <p id="empty-help">Add a URL or capture a download from your browser.</p>
+    </section>
+    </div>
+    <footer class="library-status">
+      <span id="list-count" role="status"></span>
+      <label>HTTP limit <select id="http-limit">
+        <option value="">Configured limit</option><option value="0">Unlimited</option>
+        <option value="262144">256 KB/s</option><option value="2097152">2 MB/s</option><option value="10485760">10 MB/s</option>
+      </select></label>
+      <span>Download speed <strong id="stat-speed">0 B/s</strong></span>
+    </footer>
   </main>
 </div>
 
@@ -74,11 +91,43 @@
         <button type="button" id="add-browse">Browse…</button>
       </span>
     </label>
+    <label id="add-queue-label" hidden>Queue<select id="add-queue"><option value="main">Main</option></select></label>
+    <label>Publisher SHA-256 (optional)<input type="text" id="add-hash" pattern="[0-9a-fA-F]{64}" placeholder="64 hexadecimal digits" spellcheck="false"></label>
+    <details><summary>Import a Metalink file</summary>
+      <input type="file" id="add-metalink" accept=".meta4,application/metalink4+xml" aria-label="Choose Metalink file">
+      <p class="hint" id="import-error" role="status"></p>
+    </details>
     <label class="check"><input type="checkbox" id="add-ytdlp"> Extract with yt-dlp (video pages)</label>
     <menu>
       <button type="button" value="cancel">Cancel</button>
       <button value="ok" class="primary" id="add-ok">Download</button>
     </menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-transfer" aria-label="Transfer details">
+  <form method="dialog">
+    <h2 id="transfer-name">Transfer details</h2>
+    <p id="transfer-status" class="hint"></p>
+    <label id="transfer-queue-label">Queue<select id="transfer-queue"></select></label>
+    <div id="transfer-limits">
+      <label>Speed limit for this run (KB/s, 0 = unlimited)<input type="number" id="transfer-speed" min="0" max="1048576" required></label>
+      <label>Maximum connections<input type="number" id="transfer-connections" min="1" max="32" required></label>
+      <button type="button" id="transfer-defaults">Use current defaults</button>
+    </div>
+    <button type="button" id="transfer-refresh">Refresh link…</button>
+    <menu><button type="button" value="cancel">Cancel</button><button value="ok" class="primary">Apply</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-refresh" aria-label="Refresh download link">
+  <form method="dialog">
+    <h2>Refresh download link</h2>
+    <label>Download<select id="refresh-target"></select></label>
+    <button type="button" id="refresh-page" hidden>Open original page</button>
+    <label>Replacement URL<input id="refresh-url" type="url" required></label>
+    <p class="hint">Paste a fresh link or right-click it in your browser and choose “Use link to refresh an MDM download”. MDM checks the saved ranges before continuing.</p>
+    <menu><button type="button" value="cancel">Cancel</button><button value="ok" class="primary">Verify and resume</button></menu>
   </form>
 </dialog>
 
@@ -104,30 +153,21 @@
 <dialog id="dlg-extension" aria-label="Browser extension">
   <form method="dialog">
     <h2>Browser extension</h2>
-    <p class="hint">This is the half that captures downloads out of the
-      browser. It is carried by every way of installing MDM — there is nothing
-      to download and nothing to build. These are the copies already on this
-      machine.</p>
+    <p class="hint">Choose your browser to install the extension bundled with MDM.</p>
 
     <div class="ext-rows">
       <label>Firefox
         <span class="path" id="ext-firefox-path">—</span>
         <button type="button" id="ext-firefox" class="primary">Install</button>
       </label>
-      <p class="hint">Opens the add-on in Firefox. Click <b>Add</b> there and it
-        is done — it stays installed across restarts.</p>
+      <p class="hint">Choose <b>Add</b> when Firefox opens.</p>
 
       <label>Chrome, Brave, Edge, Vivaldi
         <span class="path" id="ext-chrome-path">—</span>
         <button type="button" id="ext-chrome" class="primary">Show me how</button>
       </label>
-      <p class="hint">Chromium will not let a program add an extension on its
-        own, and there is no one-click equivalent of Firefox’s. It is four steps
-        by hand, and this shows them with the folder to paste in.</p>
       <ol class="steps" id="ext-chrome-steps" hidden>
-        <li>Open a new tab and go to <code>chrome://extensions</code>. Typing it
-          is the only way in — a browser will not open that address for a
-          program that asks.</li>
+        <li>Type <code>chrome://extensions</code> in a new tab.</li>
         <li>Turn on <b>Developer mode</b>, top right.</li>
         <li>Click <b>Load unpacked</b>.</li>
         <li>Paste this folder into the dialog and choose it:
@@ -148,82 +188,74 @@
   <form method="dialog">
     <h2>Settings</h2>
 
-    <h3>Browser extension</h3>
-    <p class="hint">The half that captures downloads out of the browser. It
-      ships with every way of installing MDM — there is nothing to download.
-      <button type="button" id="btn-extension">Install or check it…</button></p>
-
-    <h3>Downloads</h3>
-    <div class="grid">
-      <label>Download folder
-        <span class="path-row">
-          <input type="text" id="s-dir">
-          <button type="button" id="s-browse">Browse…</button>
-        </span>
-      </label>
-      <label class="check"><input type="checkbox" id="s-categorize"> Sort into category folders</label>
-
-      <label>Connections per server (ceiling, 1–32)
-        <input type="number" id="s-connections" min="1" max="32">
-      </label>
-      <label>Minimum segment size
-        <input type="text" id="s-minsplit" placeholder="1M">
-      </label>
-      <label>Simultaneous downloads
-        <input type="number" id="s-concurrent" min="1" max="20">
-      </label>
-      <label>Global speed limit (KB/s, 0 = unlimited)
-        <input type="number" id="s-maxspeed" min="0">
-      </label>
-      <label>Per-download limit (KB/s, 0 = unlimited)
-        <input type="number" id="s-maxspeed-each" min="0">
-      </label>
-      <label>Retries before giving up
-        <input type="number" id="s-retries" min="0" max="20">
-      </label>
-      <label>Proxy
-        <input type="text" id="s-proxy" placeholder="blank = system settings, off = go direct">
-      </label>
-      <label>Sites MDM asks first
-        <input type="text" id="s-singleuse" placeholder="filekeeper.net — hosts whose links work once">
-      </label>
-      <label>Default video format
-        <input type="text" id="s-format">
-      </label>
-      <label>Take cookies from browser
-        <input type="text" id="s-cookies" placeholder="firefox — blank to disable">
-      </label>
-      <label>Extra yt-dlp arguments
-        <input type="text" id="s-ytargs" placeholder="--extractor-args youtube:player_client=web_safari">
-      </label>
-      <label class="check"><input type="checkbox" id="s-ytupdate"> Keep yt-dlp up to date</label>
-      <label class="check"><input type="checkbox" id="s-checksum"> Compute SHA-256 when finished</label>
-      <label class="check"><input type="checkbox" id="s-notify"> Desktop notifications</label>
-      <label class="check"><input type="checkbox" id="s-clipboard"> Watch clipboard for links</label>
-
+    <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" role="tab" id="tab-general" aria-controls="prefs-general" aria-selected="true" tabindex="0">General</button>
+      <button type="button" role="tab" id="tab-transfers" aria-controls="prefs-transfers" aria-selected="false" tabindex="-1">Transfers</button>
+      <button type="button" role="tab" id="tab-schedule" aria-controls="prefs-schedule" aria-selected="false" tabindex="-1">Schedule</button>
+      <button type="button" role="tab" id="tab-video" aria-controls="prefs-video" aria-selected="false" tabindex="-1">Video</button>
+      <button type="button" role="tab" id="tab-logins" aria-controls="prefs-logins" aria-selected="false" tabindex="-1">Logins</button>
     </div>
-
-    <h3>Schedule</h3>
-    <p class="hint">Downloads run only inside this window. A window whose end is
-      earlier than its start runs overnight, e.g. 23:00 to 06:00.</p>
-    <div class="grid">
-      <label class="check"><input type="checkbox" id="q-enabled"> Restrict downloads to a time window</label>
-      <label>Start<input type="time" id="q-start"></label>
-      <label>Stop<input type="time" id="q-stop"></label>
-    </div>
-    <div class="days" id="q-days"></div>
-
-    <h3>Site logins</h3>
-    <p class="hint">For servers that ask for a username and password. A download
-      captured from the browser already carries the session you are signed in
-      with; this is for links added by hand. Stored in plain text in
-      settings.toml.</p>
-    <table class="creds" id="s-creds"></table>
-    <div class="cred-add">
-      <input type="text" id="s-cred-host" placeholder="files.example.com">
-      <input type="text" id="s-cred-user" placeholder="username" autocomplete="off">
-      <input type="password" id="s-cred-pass" placeholder="password" autocomplete="new-password">
-      <button type="button" id="s-cred-add">Add</button>
+    <div class="settings-body">
+      <section role="tabpanel" id="prefs-general" aria-labelledby="tab-general">
+        <label>Download folder
+          <span class="path-row"><input type="text" id="s-dir"><button type="button" id="s-browse">Browse…</button></span>
+        </label>
+        <label class="check"><input type="checkbox" id="s-categorize"> Sort files into category folders</label>
+        <label class="check"><input type="checkbox" id="s-notify"> Show desktop notifications</label>
+        <label class="check"><input type="checkbox" id="s-clipboard"> Watch clipboard for links</label>
+        <div class="pref-row"><span>Browser capture</span><button type="button" id="btn-extension">Set up extension…</button></div>
+      </section>
+      <section role="tabpanel" id="prefs-transfers" aria-labelledby="tab-transfers" hidden>
+        <label>Simultaneous downloads<input type="number" id="s-concurrent" min="1" max="20"></label>
+        <div class="pref-pair">
+          <label>Total speed limit (KB/s)<input type="number" id="s-maxspeed" min="0" aria-describedby="limit-help"></label>
+          <label>Per-download limit (KB/s)<input type="number" id="s-maxspeed-each" min="0" aria-describedby="limit-help"></label>
+        </div>
+        <p class="hint" id="limit-help">Use 0 for unlimited speed.</p>
+        <label class="check"><input type="checkbox" id="s-checksum"> Calculate SHA-256 after download</label>
+        <details class="advanced-prefs">
+          <summary>Advanced connection settings</summary>
+          <div class="pref-pair">
+            <label>Connections per server (1–32)<input type="number" id="s-connections" min="1" max="32"></label>
+            <label>Minimum segment size<input type="text" id="s-minsplit" placeholder="1M"></label>
+          </div>
+          <label>Retry limit<input type="number" id="s-retries" min="0" max="20"></label>
+          <label>Proxy<input type="text" id="s-proxy" placeholder="Leave blank for system proxy, or enter off"></label>
+          <label>Sites with single-use links<input type="text" id="s-singleuse" placeholder="filekeeper.net, example.com"></label>
+        </details>
+      </section>
+      <section role="tabpanel" id="prefs-schedule" aria-labelledby="tab-schedule" hidden>
+        <label>Queue<select id="q-select"></select></label>
+        <details id="q-new"><summary>New queue</summary><div class="path-row"><input type="text" id="q-name" aria-label="Queue name" maxlength="80"><button type="button" id="q-create">Add</button></div></details>
+        <label id="q-cap-label" hidden>Simultaneous downloads<input type="number" id="q-cap" min="1" max="20"></label>
+        <label class="check"><input type="checkbox" id="q-enabled"> Limit downloads to a time window</label>
+        <fieldset id="schedule-window">
+          <legend>Download window</legend>
+          <div class="pref-pair">
+            <label>Start<input type="time" id="q-start" required></label>
+            <label>Stop<input type="time" id="q-stop" required></label>
+          </div>
+          <p class="hint">An earlier stop time runs the queue overnight.</p>
+          <div class="days" id="q-days" role="group" aria-label="Days of the week"></div>
+          <p class="hint">Leave all days unchecked to run every day.</p>
+        </fieldset>
+      </section>
+      <section role="tabpanel" id="prefs-video" aria-labelledby="tab-video" hidden>
+        <label class="check"><input type="checkbox" id="s-ytupdate"> Keep yt-dlp up to date</label>
+        <label>Default video format<input type="text" id="s-format"></label>
+        <label>Browser for cookies<input type="text" id="s-cookies" placeholder="e.g. firefox (leave blank to disable)"></label>
+        <label>Extra yt-dlp arguments<input type="text" id="s-ytargs" placeholder="e.g. --write-info-json"></label>
+      </section>
+      <section role="tabpanel" id="prefs-logins" aria-labelledby="tab-logins" hidden>
+        <p class="hint">Logins for manually added links are stored in plain text in <code>settings.toml</code>. Browser captures use your signed-in session.</p>
+        <table class="creds" id="s-creds" aria-label="Saved logins"></table>
+        <label>Site<input type="text" id="s-cred-host" placeholder="files.example.com"></label>
+        <div class="pref-pair">
+          <label>Username<input type="text" id="s-cred-user" autocomplete="off"></label>
+          <label>Password<input type="password" id="s-cred-pass" autocomplete="new-password"></label>
+        </div>
+        <button type="button" id="s-cred-add">Add login</button>
+      </section>
     </div>
     <menu>
       <button type="button" value="cancel">Cancel</button>
@@ -235,6 +267,7 @@
 <div id="toast" class="toast" role="status" hidden></div>
 
 <script src="format.js"></script>
+<script src="imports.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
